@@ -1,386 +1,393 @@
-import asyncio
-import json
 from abc import ABC, abstractmethod
-from typing import Dict, List, Any, Optional, AsyncGenerator, Union
-from datetime import datetime
+from typing import Dict, Any, List, Optional, Union
 import logging
-from concurrent.futures import ThreadPoolExecutor
-import time
-import hashlib
-from functools import wraps
+from datetime import datetime, timedelta
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
 
-from .config import ProviderConfig
+from orchestrator.core.performance_monitor import PerformanceMonitor
+from orchestrator.providers.config import LLMProviderConfig
 
 logger = logging.getLogger(__name__)
 
-class RateLimiter:
-    def __init__(self, requests_per_second: float = 1.0):
-        self.rate_limit = requests_per_second
-        self.min_interval = 1.0 / requests_per_second
-        self.last_request = 0
-        self._lock = asyncio.Lock()
-    
-    async def acquire(self):
-        async with self._lock:
-            now = time.time()
-            time_since_last = now - self.last_request
-            if time_since_last < self.min_interval:
-                await asyncio.sleep(self.min_interval - time_since_last)
-            self.last_request = time.time()
-    
-    def wait_time(self) -> float:
-        now = time.time()
-        time_since_last = now - self.last_request
-        if time_since_last < self.min_interval:
-            return self.min_interval - time_since_last
-        return 0
+@dataclass
+class LLMResponse:
+    """Represents a response from an LLM provider."""
+    content: str
+    model: str
+    usage: Dict[str, int]
+    provider: str
+    request_id: str
+    timestamp: datetime = field(default_factory=datetime.now)
+    latency_ms: float = 0.0
+
+@dataclass
+class LLMRequest:
+    """Represents a request to an LLM provider."""
+    model_name: str
+    prompt: str
+    max_tokens: Optional[int] = 1000
+    temperature: Optional[float] = 0.7
+    top_p: Optional[float] = 1.0
+    frequency_penalty: Optional[float] = 0.0
+    presence_penalty: Optional[float] = 0.0
+    stop_sequences: Optional[List[str]] = None
+    stream: bool = False
+    custom_params: Dict[str, Any] = field(default_factory=dict)
+
+@dataclass
+class LLMMessage:
+    """Represents a message in an LLM conversation."""
+    role: str  # 'system', 'user', 'assistant'
+    content: str
+    function_call: Optional[Dict[str, Any]] = None
+    name: Optional[str] = None
 
 class LLMProvider(ABC):
-    def __init__(self, config: ProviderConfig):
+    """Abstract base class for LLM providers with failover capabilities."""
+    
+    def __init__(self, config: LLMProviderConfig, provider_name: str):
         self.config = config
-        self.rate_limiter = RateLimiter(config.rate_limit)
-        self._executor = ThreadPoolExecutor(max_workers=2)
-        logger.debug(f"Initialized {self.__class__.__name__} with rate limit {config.rate_limit}")
-    
+        self.provider_name = provider_name
+        self.performance_monitor = PerformanceMonitor()
+        self._health_check_interval = config.health_check_interval or 300
+        self._last_health_check = datetime.now()
+        self.model_capabilities = config.model_capabilities or {}
+        
     @abstractmethod
-    async def generate(
-        self,
-        prompt: str,
-        model: str = None,
-        max_tokens: int = 512,
-        temperature: float = 0.7,
-        **kwargs
-    ) -> str:
+    async def generate(self, request: LLMRequest) -> LLMResponse:
+        """Generate a response from the LLM."""
         pass
     
     @abstractmethod
-    async def generate_stream(
-        self,
-        prompt: str,
-        model: str = None,
-        max_tokens: int = 512,
-        temperature: float = 0.7,
-        **kwargs
-    ) -> AsyncGenerator[str, None]:
+    async def generate_stream(self, request: LLMRequest) -> AsyncIterator[LLMResponse]:
+        """Generate a streaming response from the LLM."""
         pass
     
     @abstractmethod
-    def validate_model(self, model: str) -> bool:
+    def get_available_models(self) -> List[str]:
+        """Get the list of available models for this provider."""
         pass
     
-    async def __aenter__(self):
-        await self.rate_limiter.acquire()
-        return self
-    
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
+    @abstractmethod
+    async def health_check(self) -> bool:
+        """Check if the provider is healthy and ready to serve requests."""
         pass
     
-    def __call__(self, *args, **kwargs):
-        return self.generate(*args, **kwargs)
+    async def validate_config(self) -> bool:
+        """Validate the provider configuration."""
+        try:
+            await self.health_check()
+            return True
+        except Exception as e:
+            logger.error(f"Provider {self.provider_name} validation failed: {e}")
+            return False
+    
+    async def should_failover(self) -> bool:
+        """Check if failover is needed based on monitoring."""
+        if datetime.now() - self._last_health_check > timedelta(seconds=self._health_check_interval):
+            self._last_health_check = datetime.now()
+            return not await self.health_check()
+        return False
+    
+    def estimate_cost(self, request: LLMRequest) -> float:
+        """Estimate the cost of a request based on model and input/output tokens."""
+        model_name = request.model_name
+        pricing = self.config.pricing.get(model_name, {})
+        
+        if not pricing:
+            logger.warning(f"No pricing info for model {model_name} on provider {self.provider_name}")
+            return 0.0
+        
+        input_tokens = len(request.prompt.split()) / 1000  # Rough approximation
+        output_tokens = request.max_tokens
+        
+        return (pricing.get('input', 0) * input_tokens + 
+                pricing.get('output', 0) * output_tokens) * 1000  # Convert to cents for display
+    
+    def get_metrics(self) -> Dict[str, Any]:
+        """Get provider-specific metrics."""
+        return {
+            'provider': self.provider_name,
+            'model_capabilities': self.model_capabilities,
+            'estimated_monthly_cost': self.config.get_estimated_monthly_cost()
+        }
 
 class OpenAIProvider(LLMProvider):
-    def __init__(self, config: ProviderConfig):
-        if not config.api_key:
-            raise ValueError("OpenAI provider requires API key")
-        super().__init__(config)
+    """OpenAI provider implementation with failover support."""
+    
+    def __init__(self, config: LLMProviderConfig, provider_name: str = "openai"):
+        super().__init__(config, provider_name)
+        self.client = None
+        self._models = config.get('models', ['gpt-3.5-turbo', 'gpt-4'])
+        
         try:
             import openai
-            self.openai = openai
-            self.client = openai.AsyncOpenAI(api_key=config.api_key)
+            self.client = openai.AsyncOpenAI(
+                api_key=config.get('api_key'),
+                base_url=config.get('base_url')
+            )
         except ImportError:
-            raise ImportError("OpenAI dependencies not installed. Run: pip install openai")
+            logger.error("OpenAI library not found. Install with: pip install openai")
+            raise
+        except Exception as e:
+            logger.error(f"Failed to initialize OpenAI client: {e}")
+            raise
     
-    async def generate(self, prompt: str, model: str = None, **kwargs) -> str:
-        async with self:
-            model = model or self.config.default_model or "gpt-3.5-turbo"
-            if not self.validate_model(model):
-                raise ValueError(f"Invalid model: {model}")
-            
-            try:
-                logger.debug(f"Generating with OpenAI model: {model}")
+    async def generate(self, request: LLMRequest) -> LLMResponse:
+        """Generate a response using OpenAI."""
+        start_time = datetime.now()
+        
+        messages = []
+        if request.prompt:
+            messages.append({"role": "user", "content": request.prompt})
+        
+        try:
+            if request.stream:
+                response_list = []
+                async for chunk in self._generate_stream(messages):
+                    response_list.append(chunk)
+                final_chunk = response_list[-1]
+                return final_chunk
+            else:
                 response = await self.client.chat.completions.create(
-                    model=model,
-                    messages=[{"role": "user", "content": prompt}],
-                    max_tokens=kwargs.get('max_tokens', 512),
-                    temperature=kwargs.get('temperature', 0.7),
-                    **{k: v for k, v in kwargs.items() if k not in ['max_tokens', 'temperature']}
+                    model=request.model_name,
+                    messages=messages,
+                    max_tokens=request.max_tokens,
+                    temperature=request.temperature,
+                    top_p=request.top_p,
+                    stop=request.stop_sequences
                 )
-                return response.choices[0].message.content
-            except Exception as e:
-                logger.error(f"OpenAI generation failed: {e}")
-                raise
+                
+                latency = (datetime.now() - start_time).total_seconds() * 1000
+                
+                return LLMResponse(
+                    content=response.choices[0].message.content,
+                    model=request.model_name,
+                    usage=response.usage.model_dump() if response.usage else {},
+                    provider=self.provider_name,
+                    request_id=response.id,
+                    latency_ms=latency
+                )
+                
+        except Exception as e:
+            logger.error(f"OpenAI generation failed: {e}")
+            raise
     
-    async def generate_stream(self, prompt: str, model: str = None, **kwargs) -> AsyncGenerator[str, None]:
-        async with self:
-            model = model or self.config.default_model or "gpt-3.5-turbo"
-            if not self.validate_model(model):
-                raise ValueError(f"Invalid model: {model}")
-            
-            try:
-                full_response = ""
-                async for chunk in self.client.chat.completions.create(
-                    model=model,
-                    messages=[{"role": "user", "content": prompt}],
-                    max_tokens=kwargs.get('max_tokens', 512),
-                    temperature=kwargs.get('temperature', 0.7),
-                    stream=True
-                ):
-                    delta = chunk.choices[0].delta.content or ""
-                    full_response += delta
-                    yield delta
-            except Exception as e:
-                logger.error(f"OpenAI stream generation failed: {e}")
-                raise
-    
-    def validate_model(self, model: str) -> bool:
-        valid_models = {
-            "gpt-4", "gpt-4-turbo", "gpt-4o", "gpt-4o-mini",
-            "gpt-3.5-turbo", "gpt-3.5-turbo-16k"
-        }
-        return model in valid_models
-
-class AnthropicProvider(LLMProvider):
-    def __init__(self, config: ProviderConfig):
-        if not config.api_key:
-            raise ValueError("Anthropic provider requires API key")
-        super().__init__(config)
+    async def generate_stream(self, request: LLMRequest):
+        """Generate a streaming response using OpenAI."""
+        start_time = datetime.now()
+        messages = []
+        
+        if request.prompt:
+            messages.append({"role": "user", "content": request.prompt})
+        
         try:
-            import anthropic
-            self.anthropic = anthropic
-            self.client = anthropic.AsyncAnthropic(api_key=config.api_key)
+            async with self.client.chat.completions.stream(
+                model=request.model_name,
+                messages=messages,
+                max_tokens=request.max_tokens,
+                temperature=request.temperature,
+                top_p=request.top_p,
+                stop=request.stop_sequences
+            ) as stream:
+                chunk_counter = 0
+                async for chunk_data in stream:
+                    latency = (datetime.now() - start_time).total_seconds() * 1000
+                    
+                    # Create a response for each chunk
+                    response = LLMResponse(
+                        content=chunk_data.choices[0].delta.content or '',
+                        model=request.model_name,
+                        usage={},
+                        provider=self.provider_name,
+                        request_id=f"{chunk_data.id}-{chunk_counter}",
+                        timestamp=datetime.now(),
+                        latency_ms=latency
+                    )
+                    yield response
+                    chunk_counter += 1
+                    
+        except Exception as e:
+            logger.error(f"OpenAI streaming generation failed: {e}")
+            raise
+    
+    async def _generate_stream(self, messages: List[Dict]) -> LLMResponse:
+        """Internal streaming generation method (used in generate for simplicity)."""
+        response = await self.generate_stream(LLMRequest(
+            model_name=messages[0]['content'].split(':')[0] if ':' in messages[0]['content'] else 'gpt-3.5-turbo',
+            prompt=messages[0]['content'][len('Model:')+1:] if ':' in messages[0]['content'] else messages[0]['content']
+        ))
+        async for chunk in response:
+            return chunk
+        return LLMResponse(content="", model="", usage={}, provider=self.provider_name, request_id="", latency_ms=0)
+    
+    def get_available_models(self) -> List[str]:
+        """Get available models for OpenAI."""
+        return self._models
+    
+    async def health_check(self) -> bool:
+        """Check OpenAI API health."""
+        try:
+            if self.client:
+                response = await self.client.chat.completions.create(
+                    model=self._models[0],
+                    messages=[{"role": "user", "content": "Hello"}],
+                    max_tokens=1
+                )
+                return bool(response)
+        except Exception as e:
+            logger.warning(f"OpenAI health check failed: {e}")
+            return False
+        return False
+    
+    async def estimate_cost(self, request: LLMRequest) -> float:
+        """Estimate cost for OpenAI request."""
+        model_name = request.model_name
+        pricing = self.config.get(model_name, [
+            {'input': 0.01, 'output': 0.03},  # gpt-3.5-turbo
+            {'input': 0.03, 'output': 0.06},  # gpt-4
+        ])
+        
+        # Find best match for model
+        best_model_config = pricing[0]
+        for config in pricing:
+            if model_name in str(config) or hasattr(config, 'get'):
+                best_model_config = config
+                break
+        
+        return super().estimate_cost(request)
+
+class AzureOpenAIProvider(OpenAIProvider):
+    """Azure OpenAI provider implementation with Azure AD authentication."""
+    
+    def __init__(self, config: LLMProviderConfig, provider_name: str = "azure-openai"):
+        super().__init__(config, provider_name)
+        self.api_version = config.get('api_version', '2023-05-15')
+        self.resource_name = config.get('resource_name')
+        self.deployment_name = config.get('deployment_name')
+        
+        try:
+            import openai
+            base_url = f"https://{self.resource_name}.openai.azure.com/openai/deployments/{self.deployment_name}"
+            api_key = config.get('api_key')
+            
+            self.client = openai.AsyncAzureOpenAI(
+                api_key=api_key,
+                api_version=self.api_version,
+                azure_endpoint=base_url
+            )
         except ImportError:
-            raise ImportError("Anthropic dependencies not installed. Run: pip install anthropic")
+            logger.error("OpenAI library not found. Install with: pip install openai")
+            raise
+        except Exception as e:
+            logger.error(f"Failed to initialize Azure OpenAI client: {e}")
+            raise
     
-    async def generate(self, prompt: str, model: str = None, **kwargs) -> str:
-        async with self:
-            model = model or self.config.default_model or "claude-3-sonnet"
-            if not self.validate_model(model):
-                raise ValueError(f"Invalid model: {model}")
-            
-            try:
-                logger.debug(f"Generating with Anthropic model: {model}")
-                response = await self.client.messages.create(
-                    model=model,
-                    max_tokens=kwargs.get('max_tokens', 512),
-                    temperature=kwargs.get('temperature', 0.7),
-                    messages=[{"role": "user", "content": prompt}]
+    def get_available_models(self) -> List[str]:
+        """Get available models for Azure OpenAI."""
+        return self._models
+    
+    async def health_check(self) -> bool:
+        """Check Azure OpenAI API health."""
+        try:
+            if self.client:
+                response = await self.client.chat.completions.create(
+                    model=self._models[0],
+                    messages=[{"role": "user", "content": "Hello from Azure OpenAI"}],
+                    max_tokens=1
                 )
-                return response.content[0].text
-            except Exception as e:
-                logger.error(f"Anthropic generation failed: {e}")
-                raise
-    
-    async def generate_stream(self, prompt: str, model: str = None, **kwargs) -> AsyncGenerator[str, None]:
-        async with self:
-            model = model or self.config.default_model or "claude-3-sonnet"
-            if not self.validate_model(model):
-                raise ValueError(f"Invalid model: {model}")
-            
-            try:
-                async with self.client.messages.stream(
-                    model=model,
-                    max_tokens=kwargs.get('max_tokens', 512),
-                    temperature=kwargs.get('temperature', 0.7),
-                    messages=[{"role": "user", "content": prompt}]
-                ) as stream:
-                    async for text in stream.text_stream:
-                        yield text
-            except Exception as e:
-                logger.error(f"Anthropic stream generation failed: {e}")
-                raise
-    
-    def validate_model(self, model: str) -> bool:
-        valid_models = {
-            "claude-3-opus-20240229", "claude-3-sonnet-20240229",
-            "claude-3-haiku-20240307"
-        }
-        return model in valid_models
-
-class HuggingFaceProvider(LLMProvider):
-    def __init__(self, config: ProviderConfig):
-        super().__init__(config)
-        try:
-            from transformers import AutoModelForCausalLM, AutoTokenizer
-            from transformers.generation.utils import GenerationConfig
-            self.transformers = transformers
-            self.tokenizer = None
-            self.model = None
-            self._load_model()
-        except ImportError:
-            raise ImportError("Transformers dependencies not installed. Run: pip install transformers")
-    
-    def _load_model(self):
-        try:
-            model_name = self.config.model_name or "microsoft/DialoGPT-medium"
-            self.tokenizer = self.transformers.AutoTokenizer.from_pretrained(model_name)
-            self.model = self.transformers.AutoModelForCausalLM.from_pretrained(
-                model_name,
-                device_map="auto" if hasattr(self.transformers, 'AutoModelForCausalLM') else None
-            )
-            logger.info(f"Loaded HuggingFace model: {model_name}")
+                return bool(response)
         except Exception as e:
-            logger.error(f"Failed to load HuggingFace model: {e}")
-            raise
+            logger.warning(f"Azure OpenAI health check failed: {e}")
+            return False
+        return False
     
-    async def generate(self, prompt: str, model: str = None, **kwargs) -> str:
-        model_name = model or self.config.model_name or "microsoft/DialoGPT-medium"
-        if not self.validate_model(model_name):
-            raise ValueError(f"Invalid model: {model_name}")
+    async def estimate_cost(self, request: LLMRequest) -> float:
+        """Estimate cost for Azure OpenAI request."""
+        # Azure OpenAI pricing is similar to OpenAI with Azure-specific multipliers
+        return super().estimate_cost(request)
+    
+    async def generate(self, request: LLMRequest) -> LLMResponse:
+        """Override to add Azure-specific headers."""
+        start_time = datetime.now()
+        
+        messages = []
+        if request.prompt:
+            messages.append({"role": "user", "content": request.prompt})
         
         try:
-            inputs = self.tokenizer.encode(prompt, return_tensors="pt")
-            generation_config = GenerationConfig(
-                max_new_tokens=kwargs.get('max_tokens', 512),
-                temperature=kwargs.get('temperature', 0.7),
-                do_sample=True,
-                top_p=0.9,
-                pad_token_id=self.tokenizer.eos_token_id
+            headers = {
+                "azure-openai-resource": self.resource_name,
+                "azure-openai-deployment": self.deployment_name,
+                "azure-openai-model": request.model_name
+            }
+            
+            response = await self.client.chat.completions.create(
+                model=request.model_name,
+                messages=messages,
+                max_tokens=request.max_tokens,
+                temperature=request.temperature,
+                top_p=request.top_p,
+                stream=request.stream
             )
             
-            with torch.no_grad():
-                outputs = self.model.generate(
-                    inputs,
-                    generation_config=generation_config,
-                    return_dict_in_generate=True,
-                    output_scores=True
+            # Parse response based on whether it's streaming or not
+            if request.stream:
+                return await self._handle_streaming_response(response, request, start_time)
+            else:
+                latency = (datetime.now() - start_time).total_seconds() * 1000
+                return LLMResponse(
+                    content=response.choices[0].message.content,
+                    model=request.model_name,
+                    usage=response.usage.model_dump() if response.usage else {},
+                    provider=self.provider_name,
+                    request_id=response.id,
+                    timestamp=datetime.now(),
+                    latency_ms=latency
                 )
-            
-            response = self.tokenizer.decode(outputs.sequences[0], skip_special_tokens=True)
-            return response[len(prompt):].strip()
+                
         except Exception as e:
-            logger.error(f"HuggingFace generation failed: {e}")
+            logger.error(f"Azure OpenAI generation failed: {e}")
             raise
     
-    async def generate_stream(self, prompt: str, model: str = None, **kwargs) -> AsyncGenerator[str, None]:
-        model_name = model or self.config.model_name or "microsoft/DialoGPT-medium"
-        if not self.validate_model(model_name):
-            raise ValueError(f"Invalid model: {model_name}")
+    async def _handle_streaming_response(self, response, request: LLMRequest, start_time: datetime) -> LLMResponse:
+        """Handle streaming response with Azure headers."""
+        chunk_counter = 0
+        full_content = ""
         
-        try:
-            inputs = self.tokenizer.encode(prompt, return_tensors="pt")
-            generation_config = GenerationConfig(
-                max_new_tokens=kwargs.get('max_tokens', 512),
-                temperature=kwargs.get('temperature', 0.7),
-                do_sample=True,
-                top_p=0.9,
-                pad_token_id=self.tokenizer.eos_token_id
+        async for chunk_data in response:
+            chunk_counter += 1
+            full_content += chunk_data.choices[0].delta.content or ""
+            latency = (datetime.now() - start_time).total_seconds() * 1000
+            
+            # Create response object for each chunk
+            final_response = LLMResponse(
+                content=chunk_data.choices[0].delta.content or '',
+                model=request.model_name,
+                usage={},
+                provider=self.provider_name,
+                request_id=f"{chunk_data.id}-{chunk_counter}",
+                timestamp=datetime.now(),
+                latency_ms=latency
             )
-            
-            with torch.no_grad():
-                outputs = self.model.generate(
-                    inputs,
-                    generation_config=generation_config,
-                    return_dict_in_generate=True,
-                    output_scores=True
-                )
-            
-            response = self.tokenizer.decode(outputs.sequences[0], skip_special_tokens=True)
-            for word in response[len(prompt):].strip().split():
-                yield word + " "
-                await asyncio.sleep(0.01)
-        except Exception as e:
-            logger.error(f"HuggingFace stream generation failed: {e}")
-            raise
-    
-    def validate_model(self, model: str) -> bool:
-        return True
-
-class VertexAIProvider(LLMProvider):
-    def __init__(self, config: ProviderConfig):
-        if not config.api_key:
-            raise ValueError("Vertex AI provider requires API key")
-        super().__init__(config)
-        try:
-            from google.cloud import aiplatform
-            from google.generativeai import genai
-            self.genai = genai
-            self.aiplatform = aiplatform
-            self.client = None
-            self._initialize_client()
-        except ImportError:
-            raise ImportError("Google Cloud dependencies not installed")
-    
-    def _initialize_client(self):
-        try:
-            project_id = self.config.project_id or "your-project-id"
-            location = self.config.location or "us-central1"
-            endpoint = self.config.endpoint or "v1"
-            
-            self.aiplatform.init(project=project_id, location=location)
-            
-            self.client = self.genai.Client(
-                project=project_id,
-                location=location,
-                api_endpoint=f"https://{location}-aiplatform.googleapis.com"
-            )
-            
-            logger.info(f"Initialized Vertex AI client for project {project_id}")
-        except Exception as e:
-            logger.error(f"Failed to initialize Vertex AI client: {e}")
-            raise
-    
-    async def generate(self, prompt: str, model: str = None, **kwargs) -> str:
-        model_name = model or self.config.default_model or "gemini-1.5-pro"
-        if not self.validate_model(model_name):
-            raise ValueError(f"Invalid model: {model_name}")
+            yield final_response
         
-        try:
-            logger.debug(f"Generating with Vertex AI model: {model_name}")
-            
-            model_instance = self.client.get_model(model_name)
-            response = model_instance.predict(prompt)
-            
-            return response.text
-        except Exception as e:
-            logger.error(f"Vertex AI generation failed: {e}")
-            raise
+        # Create final summary response
+        final_response = await self._create_summary_response(full_content, request, start_time)
+        yield final_response
     
-    async def generate_stream(self, prompt: str, model: str = None, **kwargs) -> AsyncGenerator[str, None]:
-        model_name = model or self.config.default_model or "gemini-1.5-pro"
-        if not self.validate_model(model_name):
-            raise ValueError(f"Invalid model: {model_name}")
+    async def _create_summary_response(self, full_content: str, request: LLMRequest, start_time: datetime) -> LLMResponse:
+        """Create a summary response object from streaming data."""
+        latency = (datetime.now() - start_time).total_seconds() * 1000
         
-        try:
-            model_instance = self.client.get_model(model_name)
-            
-            streaming_responses = model_instance.predict_streaming(prompt)
-            
-            for response in streaming_responses:
-                yield response.text
-        except Exception as e:
-            logger.error(f"Vertex AI stream generation failed: {e}")
-            raise
-    
-    def validate_model(self, model: str) -> bool:
-        valid_models = {
-            "gemini-1.5-pro", "gemini-1.5-flash", "gemini-1.0-pro"
-        }
-        return model in valid_models
-
-providers = {
-    "openai": OpenAIProvider,
-    "anthropic": AnthropicProvider,
-    "huggingface": HuggingFaceProvider,
-    "vertex-ai": VertexAIProvider
-}
-
-class LLMProviderFactory:
-    @staticmethod
-    def create_provider(name: str, config: ProviderConfig) -> LLMProvider:
-        if name not in providers:
-            available = ", ".join(providers.keys())
-            raise ValueError(f"Unknown provider: {name}. Available: {available}")
-        
-        return providers[name](config)
-    
-    @staticmethod
-    def list_providers() -> List[str]:
-        return list(providers.keys())
-    
-    @staticmethod
-    def register_provider(name: str, provider_class: type):
-        if not issubclass(provider_class, LLMProvider):
-            raise ValueError("Provider class must extend LLMProvider")
-        
-        providers[name] = provider_class
-        logger.info(f"Registered new provider: {name}")
+        return LLMResponse(
+            content=full_content,
+            model=request.model_name,
+            usage={},
+            provider=self.provider_name,
+            request_id=f"final-{chunk_counter}",
+            timestamp=datetime.now(),
+            latency_ms=latency
+        )
