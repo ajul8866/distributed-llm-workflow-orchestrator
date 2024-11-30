@@ -1,310 +1,448 @@
-from datetime import datetime
-from typing import Dict, Any, List, Optional
-from dataclasses import dataclass, asdict
+from typing import Optional, Dict, Any, List, Union
+from datetime import datetime, timedelta
+import logging
+from dataclasses import dataclass, field
 from enum import Enum
 
-from orchestrator.core.workflow_status import WorkflowStatus
-from orchestrator.core.workflow_executor import WorkflowExecutor
-from orchestrator.monitoring.performance_analyzer import PerformanceAnalyzer
+logger = logging.getLogger(__name__)
 
+class ComponentType(Enum):
+    WORKFLOW = "workflow"
+    LLM_PROVIDER = "llm_provider"
+    QUEUE_MANAGER = "queue_manager"
+    RESOURCE_MANAGER = "resource_manager"
+    PERFORMANCE_ANALYZER = "performance_analyzer"
+    WORKFLOW_SCHEDULER = "workflow_scheduler"
+    FAILOVER_MANAGER = "failover_manager"
+    DISTRIBUTED_ORCHESTRATOR = "distributed_orchestrator"
+
+@dataclass
+class MetricValue:
+    value: float
+    timestamp: datetime = field(default_factory=datetime.now)
+    metadata: Dict[str, Any] = field(default_factory=dict)
+    
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            'value': self.value,
+            'timestamp': self.timestamp.isoformat(),
+            'metadata': self.metadata
+        }
 
 class MetricType(Enum):
-    TASK_EXECUTION = "task_execution"
-    WORKFLOW_EXECUTION = "workflow_execution"
-    RESOURCE_UTILIZATION = "resource_utilization"
-    PERFORMANCE_METRIC = "performance_metric"
-    COST_ANALYSIS = "cost_analysis"
-    DEPENDENCY_GRAPHS = "dependency_graphs"
+    NUMBER = "number" 
+    RATE = "rate"
+    DISTRIBUTION = "distribution"
+    COUNTER = "counter"
+    BOOLEAN = "boolean"
 
+@dataclass 
+class MetricConfig:
+    name: str
+    metric_type: MetricType
+    component_type: ComponentType
+    description: str
+    unit: str = ""
+    tags: Dict[str, str] = field(default_factory=dict)
+    aggregation_window: timedelta = timedelta(minutes=1)
 
-@dataclass
-class TaskMetrics:
-    task_id: str
-    task_name: str
-    llm_provider: str
-    status: WorkflowStatus
-    start_time: datetime
-    end_time: Optional[datetime] = None
-    duration: Optional[float] = None
-    input_tokens: Optional[int] = None
-    output_tokens: Optional[int] = None
-    cost: Optional[float] = None
-    error_message: Optional[str] = None
-    retry_count: int = 0
-    dependencies_satisfied: bool = False
-    resource_allocations: Dict[str, Any] = None
-    
-    def __post_init__(self):
-        if self.end_time and self.start_time:
-            self.duration = (self.end_time - self.start_time).total_seconds()
+class WorkflowMetricValue(MetricValue):
+    def __init__(self, 
+                 value: float, 
+                 metric_config: MetricConfig,
+                 workflow_id: Optional[str] = None, 
+                 step_name: Optional[str] = None,
+                 component_instance: Optional[str] = None):
+        super().__init__(value, metadata={
+            'metric_config': metric_config.to_dict(),
+            'workflow_id': workflow_id,
+            'step_name': step_name,
+            'component_instance': component_instance
+        })
+
+class MetricStore:
+    def __init__(self, retention_days: int = 30):
+        self.retention_days = retention_days
+        self.metrics: Dict[str, List[MetricValue]] = {}
+        self._cleanup_cycle = 0
         
-        if self.resource_allocations is None:
-            self.resource_allocations = {}
+    def record(self, metric_name: str, value: float, 
+               metadata: Optional[Dict[str, Any]] = None):
+        if metric_name not in self.metrics:
+            self.metrics[metric_name] = []
+        
+        metric_value = MetricValue(value=value, timestamp=datetime.now(), metadata=metadata or {})
+        self.metrics[metric_name].append(metric_value)
+        
+        self._cleanup_cycle += 1
+        if self._cleanup_cycle >= 10:
+            self._cleanup_old_data()
+            self._cleanup_cycle = 0
+    
+    def get_metrics(self, metric_name: str, since: Optional[datetime] = None) -> List[MetricValue]:
+        if metric_name not in self.metrics:
+            return []
+        
+        if since is None:
+            since = datetime.now() - timedelta(days=self.retention_days)
+        
+        metrics = self.metrics[metric_name]
+        filtered = [m for m in metrics if m.timestamp >= since]
+        return filtered
+    
+    def get_aggregated_metrics(self, metric_name: str, window_seconds: int = 60) -> List[Dict[str, Any]]:
+        metrics = self.get_metrics(metric_name)
+        if not metrics:
+            return []
+        
+        window_size = window_seconds
+        buckets = {}
+        
+        for metric in metrics:
+            bucket_index = int((metric.timestamp - metrics[0].timestamp).total_seconds() / window_size)
+            if bucket_index not in buckets:
+                buckets[bucket_index] = []
+            buckets[bucket_index].append(metric.value)
+        
+        aggregated = []
+        for bucket_index, values in buckets.items():
+            start_time = metrics[0].timestamp + timedelta(seconds=bucket_index * window_size)
+            aggregated.append({
+                'timestamp': start_time.isoformat(),
+                'window_seconds': window_size,
+                'count': len(values),
+                'min': min(values),
+                'max': max(values),
+                'avg': sum(values) / len(values) if values else 0,
+                'p50': self._percentile(values, 0.5),
+                'p90': self._percentile(values, 0.9),
+                'p95': self._percentile(values, 0.95),
+                'p99': self._percentile(values, 0.99)
+            })
+        
+        return aggregated
+    
+    def _percentile(self, values: List[float], percentile: float) -> float:
+        sorted_values = sorted(values)
+        index = int(len(sorted_values) * percentile)
+        return sorted_values[index] if index < len(sorted_values) else sorted_values[-1]
+    
+    def _cleanup_old_data(self):
+        cutoff_time = datetime.now() - timedelta(days=self.retention_days)
+        deleted_count = 0
+        
+        for metric_name, values in self.metrics.items():
+            original_length = len(values)
+            self.metrics[metric_name] = [v for v in values if v.timestamp >= cutoff_time]
+            deleted_count += original_length - len(self.metrics[metric_name])
+        
+        if deleted_count > 0:
+            logger.debug(f"Cleaned up {deleted_count} old metric entries")
+    
+    def clear_all(self):
+        self.metrics.clear()
+        logger.info("Cleared all metrics")
 
-
-@dataclass
 class WorkflowMetrics:
-    workflow_id: str
-    workflow_name: str
-    status: WorkflowStatus
-    start_time: datetime
-    end_time: Optional[datetime] = None
-    duration: Optional[float] = None
-    total_tasks: int = 0
-    completed_tasks: int = 0
-    failed_tasks: int = 0
-    pending_tasks: int = 0
-    tasks: Dict[str, TaskMetrics] = None
-    success_rate: float = 0.0
-    average_task_duration: float = 0.0
-    total_cost: float = 0.0
-    resource_utilization: Dict[str, Any] = None
-    dependency_analysis: Dict[str, Any] = None
-    performance_bottlenecks: List[Dict[str, Any]] = None
-    load_balancing_events: List[Dict[str, Any]] = None
-    failover_events: List[Dict[str, Any]] = None
+    def __init__(self, workflow_id: str, metric_store: MetricStore):
+        self.workflow_id = workflow_id
+        self.metric_store = metric_store
+        self._base_metadata = {'workflow_id': workflow_id}
+        
+    def record_llm_request(self, 
+                          provider_name: str,
+                          llm_model: str,
+                          duration_ms: float,
+                          tokens_used: int,
+                          success: bool,
+                          error_type: Optional[str] = None):
+        
+        metadata = {
+            'provider_name': provider_name,
+            'llm_model': llm_model,
+            'tokens_used': tokens_used,
+            'success': success,
+            **self._base_metadata
+        }
+        
+        if error_type:
+            metadata['error_type'] = error_type
+        
+        self.metric_store.record('llm.request.duration_ms', duration_ms, metadata)
+        self.metric_store.record('llm.request.tokens_used', tokens_used, metadata)
+        self.metric_store.record('llm.request.success', 1.0 if success else 0.0, metadata)
+        
+        if not success and error_type:
+            self.metric_store.record(f'llm.request.error.{error_type}', 1.0, {**metadata, 'error_type': error_type})
     
-    def __post_init__(self):
-        if self.tasks is None:
-            self.tasks = {}
+    def record_workflow_execution(self,
+                                workflow_id: str,
+                                step_name: str, 
+                                step_duration_ms: float,
+                                status: str,
+                                retry_count: int = 0,
+                                parallelism_level: int = 1):
         
-        if self.resource_utilization is None:
-            self.resource_utilization = {}
-        
-        if self.dependency_analysis is None:
-            self.dependency_analysis = {}
-        
-        if self.performance_bottlenecks is None:
-            self.performance_bottlenecks = []
-        
-        if self.load_balancing_events is None:
-            self.load_balancing_events = []
-        
-        if self.failover_events is None:
-            self.failover_events = []
-        
-        self._calculate_derived_metrics()
-        
-    def _calculate_derived_metrics(self) -> None:
-        """Calculate derived metrics from task data."""
-        if not self.tasks:
-            return
-            
-        self.total_tasks = len(self.tasks)
-        self.completed_tasks = sum(1 for task in self.tasks.values() if task.status == WorkflowStatus.COMPLETED)
-        self.failed_tasks = sum(1 for task in self.tasks.values() if task.status == WorkflowStatus.FAILED)
-        self.pending_tasks = sum(1 for task in self.tasks.values() if task.status == WorkflowStatus.PENDING)
-        
-        durations = []
-        costs = []
-        
-        for task in self.tasks.values():
-            if task.duration:
-                durations.append(task.duration)
-            if task.cost:
-                costs.append(task.cost)
-                
-        self.success_rate = (
-            self.completed_tasks / self.total_tasks * 100 if self.total_tasks > 0 else 0
-        )
-        
-        self.average_task_duration = (
-            sum(durations) / len(durations) if durations else 0
-        )
-        
-        self.total_cost = sum(costs) if costs else 0
-        
-    def add_task(self, task_id: str, task_name: str, llm_provider: str, start_time: datetime) -> TaskMetrics:
-        """Add a new task to the workflow metrics."""
-        task_metrics = TaskMetrics(
-            task_id=task_id,
-            task_name=task_name,
-            llm_provider=llm_provider,
-            status=WorkflowStatus.PENDING,
-            start_time=start_time
-        )
-        self.tasks[task_id] = task_metrics
-        return task_metrics
-        
-    def update_task_status(self, task_id: str, status: WorkflowStatus, end_time: Optional[datetime] = None, error_message: Optional[str] = None, **kwargs) -> None:
-        """Update task status and any associated metrics."""
-        if task_id not in self.tasks:
-            return
-            
-        task = self.tasks[task_id]
-        task.status = status
-        
-        if status == WorkflowStatus.COMPLETED and end_time:
-            task.end_time = end_time
-            task.duration = (end_time - task.start_time).total_seconds()
-            
-        if error_message:
-            task.error_message = error_message
-            task.retry_count += 1
-            
-        if kwargs:
-            for key, value in kwargs.items():
-                if hasattr(task, key):
-                    setattr(task, key, value)
-                    
-    def calculate_failure_rate(self) -> float:
-        """Calculate the failure rate for this workflow."""
-        if self.total_tasks == 0:
-            return 0.0
-            
-        failure_rate = (self.failed_tasks / self.total_tasks) * 100
-        return round(failure_rate, 2)
-        
-    def get_task_statistics(self) -> Dict[str, Any]:
-        """Get detailed statistics for all tasks in the workflow."""
-        return {
-            "total_tasks": self.total_tasks,
-            "completed_tasks": self.completed_tasks,
-            "failed_tasks": self.failed_tasks,
-            "pending_tasks": self.pending_tasks,
-            "success_rate": self.success_rate,
-            "estimated_duration": self.duration,
-            "estimated_cost": self.total_cost,
-            "task_details": [
-                {
-                    "task_id": task_id,
-                    "task_name": task.task_name,
-                    "status": task.status.value,
-                    "duration": task.duration,
-                    "cost": task.cost,
-                    "retry_count": task.retry_count,
-                    "llm_provider": task.llm_provider
-                }
-                for task_id, task in self.tasks.items()
-            ]
+        metadata = {
+            'step_name': step_name,
+            'status': status,
+            'retry_count': retry_count,
+            'parallelism_level': parallelism_level,
+            'workflow_id': workflow_id,
+            **self._base_metadata
         }
         
-    def get_performance_insights(self) -> Dict[str, Any]:
-        """Get performance insights and recommendations."""
-        insights = {
-            "overall_health": self._assess_workflow_health(),
-            "bottlenecks": self._identify_bottlenecks(),
-            "recommendations": self._generate_recommendations(),
-            "efficiency_metrics": self._calculate_efficiency_metrics(),
-            "cost_analysis": self._analyze_cost_efficiency()
-        }
-        return insights
+        self.metric_store.record('workflow.step.duration_ms', step_duration_ms, metadata)
+        self.metric_store.record('workflow.step.status', 1.0 if status in ['success', 'completed'] else 0.0, metadata)
+    
+    def record_queue_operation(self,
+                             queue_name: str,
+                             operation: str,
+                             queue_size: int,
+                             duration_ms: float):
         
-    def _assess_workflow_health(self) -> Dict[str, Any]:
-        """Assess the overall health of the workflow."""
-        health_score = 100
-        
-        # Deduct points for failures
-        health_score -= self.failed_tasks * 10
-        
-        # Deduct points for poor success rate
-        if self.success_rate < 100:
-            health_score -= (100 - self.success_rate)
-            
-        # Deduct points for long duration
-        if self.duration and self.duration > 300:  # 5 minutes
-            health_score -= 20
-            
-        return {
-            "health_score": max(0, health_score),
-            "status": "healthy" if health_score > 80 else "degraded" if health_score > 50 else "unhealthy"
+        metadata = {
+            'queue_name': queue_name,
+            'operation': operation,
+            'queue_size': queue_size,
+            **self._base_metadata
         }
         
-    def _identify_bottlenecks(self) -> List[Dict[str, Any]]:
-        """Identify performance bottlenecks in the workflow."""
-        bottlenecks = []
+        self.metric_store.record('queue.operation.duration_ms', duration_ms, metadata)
+        self.metric_store.record('queue.size', queue_size, metadata)
+    
+    def record_resource_allocation(self,
+                                 resource_type: str,
+                                 allocated: int,
+                                 utilization_pct: float):
         
-        long_tasks = [
-            {
-                "task_id": task_id,
-                "task_name": task.task_name,
-                "duration": task.duration,
-                "llm_provider": task.llm_provider
+        metadata = {
+            'resource_type': resource_type,
+            'allocated_instances': allocated,
+            'utilization_pct': utilization_pct,
+            **self._base_metadata
+        }
+        
+        self.metric_store.record('resource.allocation.count', allocated, metadata)
+        self.metric_store.record('resource.utilization_pct', utilization_pct, metadata)
+    
+    def record_cost(self, cost_type: str, amount: float, currency: str = "USD"):
+        metadata = {
+            'cost_type': cost_type,
+            'currency': currency,
+            **self._base_metadata
+        }
+        
+        self.metric_store.record('cost.amount', amount, metadata)
+    
+    def record_failover_event(self, 
+                            failover_type: str,
+                            reason: str,
+                            duration_ms: float,
+                            affected_components: List[str]):
+        
+        metadata = {
+            'failover_type': failover_type,
+            'reason': reason,
+            'duration_ms': duration_ms,
+            'affected_components': ','.join(affected_components),
+            **self._base_metadata
+        }
+        
+        self.metric_store.record('failover.event.duration_ms', duration_ms, metadata)
+        self.metric_store.record(f'failover.event.{failover_type}', 1.0, metadata)
+    
+    def record_cache_performance(self,
+                               cache_type: str,
+                               hit_rate: float,
+                               miss_rate: float,
+                               total_requests: int,
+                               memory_kb: int):
+        
+        metadata = {
+            'cache_type': cache_type,
+            'total_requests': total_requests,
+            'memory_kb': memory_kb,
+            **self._base_metadata
+        }
+        
+        self.metric_store.record('cache.performance.hit_rate', hit_rate, metadata)
+        self.metric_store.record('cache.performance.miss_rate', miss_rate, metadata)
+        self.metric_store.record('cache.performance.total_requests', total_requests, metadata)
+    
+    def get_summary_metrics(self) -> Dict[str, Any]:
+        metrics = {}
+        
+        time_window = datetime.now() - timedelta(hours=1)
+        recent_metrics = self.metric_store.get_metrics('', since=time_window)
+        
+        if not recent_metrics:
+            return {
+                'workflow_id': self.workflow_id,
+                'time_window': '1h',
+                'no_data': True
             }
-            for task_id, task in self.tasks.items()
-            if task.duration and task.duration > 60  # 1 minute threshold
+        
+        all_metric_names = set(m.metric_config.name for m in recent_metrics)
+        
+        result = {
+            'workflow_id': self.workflow_id,
+            'time_window': '1h',
+            'metrics': {}
+        }
+        
+        for metric_name in all_metric_names:
+            values = [m.value for m in recent_metrics if m.metric_config.name == metric_name]
+            if values:
+                result['metrics'][metric_name] = {
+                    'count': len(values),
+                    'min': min(values),
+                    'max': max(values),
+                    'avg': sum(values) / len(values),
+                    'p95': self._percentile(values, 0.95),
+                    'p99': self._percentile(values, 0.99)
+                }
+        
+        return result
+    
+    def _percentile(self, values: List[float], percentile: float) -> float:
+        sorted_values = sorted(values)
+        index = int(len(sorted_values) * percentile)
+        return sorted_values[index] if index < len(sorted_values) else sorted_values[-1]
+
+class SystemMetricsCollector:
+    def __init__(self, metric_store: MetricStore):
+        self.metric_store = metric_store
+        self._base_metadata = {'component_type': 'system'}
+        
+    def record_cpu_usage(self, cpu_percent: float):
+        metadata = {
+            'cpu_percent': cpu_percent,
+            **self._base_metadata
+        }
+        self.metric_store.record('system.cpu.usage_pct', cpu_percent, metadata)
+    
+    def record_memory_usage(self, memory_mb: float, memory_percent: float):
+        metadata = {
+            'memory_mb': memory_mb,
+            'memory_percent': memory_percent,
+            **self._base_metadata
+        }
+        self.metric_store.record('system.memory.usage_mb', memory_mb, metadata)
+        self.metric_store.record('system.memory.usage_pct', memory_percent, metadata)
+    
+    def record_disk_usage(self, disk_bytes_used: int, disk_bytes_total: int):
+        metadata = {
+            'disk_bytes_used': disk_bytes_used,
+            'disk_bytes_total': disk_bytes_total,
+            **self._base_metadata
+        }
+        self.metric_store.record('system.disk.usage_bytes', disk_bytes_used, metadata)
+        self.metric_store.record('system.disk.usage_pct', (disk_bytes_used / disk_bytes_total) * 100, metadata)
+    
+    def record_network_stats(self, bytes_sent: int, bytes_recv: int, packets_sent: int, packets_recv: int):
+        metadata = {
+            'bytes_sent': bytes_sent,
+            'bytes_recv': bytes_recv,
+            'packets_sent': packets_sent,
+            'packets_recv': packets_recv,
+            **self._base_metadata
+        }
+        self.metric_store.record('system.network.bytes_sent', bytes_sent, metadata)
+        self.metric_store.record('system.network.bytes_recv', bytes_recv, metadata)
+        self.metric_store.record('system.network.packets_sent', packets_sent, metadata)
+        self.metric_store.record('system.network.packets_recv', packets_recv, metadata)
+
+class MetricsRegistry:
+    def __init__(self):
+        self.registry: Dict[str, MetricConfig] = {}
+        self._initialized = False
+        
+    def register(self, config: MetricConfig) -> None:
+        self.registry[config.name] = config
+        logger.info(f"Registered metric: {config.name}")
+    
+    def get_config(self, name: str) -> Optional[MetricConfig]:
+        return self.registry.get(name)
+    
+    def list_metrics(self, component_type: Optional[ComponentType] = None) -> List[MetricConfig]:
+        metrics = list(self.registry.values())
+        if component_type:
+            metrics = [m for m in metrics if m.component_type == component_type]
+        return metrics
+    
+    def initialize_builtin_metrics(self) -> None:
+        if self._initialized:
+            return
+        
+        builtin_configs = [
+            MetricConfig(
+                name='llm.request.duration_ms',
+                metric_type=MetricType.NUMBER,
+                component_type=ComponentType.LLM_PROVIDER,
+                description='Duration of LLM requests in milliseconds',
+                unit='ms'
+            ),
+            MetricConfig(
+                name='llm.request.tokens_used',
+                metric_type=MetricType.NUMBER,
+                component_type=ComponentType.LLM_PROVIDER,
+                description='Number of tokens used in LLM requests',
+                unit='tokens'
+            ),
+            MetricConfig(
+                name='llm.request.success',
+                metric_type=MetricType.BOOLEAN,
+                component_type=ComponentType.LLM_PROVIDER,
+                description='Whether LLM request was successful',
+                unit='boolean'
+            ),
+            MetricConfig(
+                name='workflow.step.duration_ms',
+                metric_type=MetricType.NUMBER,
+                component_type=ComponentType.WORKFLOW,
+                description='Duration of workflow steps in milliseconds',
+                unit='ms'
+            ),
+            MetricConfig(
+                name='workflow.step.status',
+                metric_type=MetricType.BOOLEAN,
+                component_type=ComponentType.WORKFLOW,
+                description='Workflow step status (1=success, 0=failure)',
+                unit='boolean'
+            ),
+            MetricConfig(
+                name='queue.operation.duration_ms',
+                metric_type=MetricType.NUMBER,
+                component_type=ComponentType.QUEUE_MANAGER,
+                description='Duration of queue operations in milliseconds',
+                unit='ms'
+            ),
+            MetricConfig(
+                name='queue.size',
+                metric_type=MetricType.COUNTER,
+                component_type=ComponentType.QUEUE_MANAGER,
+                description='Current queue size',
+                unit='count'
+            ),
+            MetricConfig(
+                name='system.cpu.usage_pct',
+                metric_type=MetricType.NUMBER,
+                component_type=ComponentType.PERFORMANCE_ANALYZER,
+                description='CPU usage percentage',
+                unit='%'
+            ),
+            MetricConfig(
+                name='system.memory.usage_pct',
+                metric_type=MetricType.NUMBER,
+                component_type=ComponentType.PERFORMANCE_ANALYZER,
+                description='Memory usage percentage',
+                unit='%'
+            )
         ]
         
-        if long_tasks:
-            bottlenecks.extend(long_tasks)
-            
-        return bottlenecks
+        for config in builtin_configs:
+            self.register(config)
         
-    def _generate_recommendations(self) -> List[Dict[str, str]]:
-        """Generate actionable recommendations."""
-        recommendations = []
-        
-        if self.failed_tasks > 0:
-            recommendations.append({
-                "type": "failure_handling",
-                "priority": "high",
-                "recommendation": f"Address {self.failed_tasks} failed tasks to improve reliability"
-            })
-            
-        if self.average_task_duration > 30:
-            recommendations.append({
-                "type": "performance_optimization",
-                "priority": "medium",
-                "recommendation": "Consider optimizing slower tasks or adjusting resource allocation"
-            })
-            
-        if self.total_cost > 1000:  # Arbitrary high cost threshold
-            recommendations.append({
-                "type": "cost_optimization",
-                "priority": "medium",
-                "recommendation": "Review cost efficiency - current workflow cost is high"
-            })
-            
-        if self.success_rate < 95:
-            recommendations.append({
-                "type": "reliability_improvement",
-                "priority": "high",
-                "recommendation": "Increase reliability through retry mechanisms or failover strategies"
-            })
-            
-        return recommendations
-        
-    def _calculate_efficiency_metrics(self) -> Dict[str, Any]:
-        """Calculate workflow efficiency metrics."""
-        if not self.tasks:
-            return {}
-            
-        avg_efficiency = 0
-        efficiency_by_provider = {}
-        
-        for task in self.tasks.values():
-            if task.duration and task.status == WorkflowStatus.COMPLETED:
-                efficiency = 100 / task.duration  # Inverse of duration (higher is better)
-                avg_efficiency += efficiency
-                
-                provider = task.llm_provider
-                if provider not in efficiency_by_provider:
-                    efficiency_by_provider[provider] = []
-                efficiency_by_provider[provider].append(efficiency)
-                
-        avg_efficiency /= len(self.tasks)
-        
-        return {
-            "average_efficiency": round(avg_efficiency, 2),
-            "efficiency_by_provider": {
-                provider: round(sum(effs) / len(effs), 2)
-                for provider, effs in efficiency_by_provider.items()
-            }
-        }
-        
-    def _analyze_cost_efficiency(self) -> Dict[str, Any]:
-        """Analyze cost efficiency of the workflow."""
-        if not self.tasks:
-            return {}
-            
-        total_cost = sum(task.cost or 0 for task in self.tasks.values())
-        avg_cost_per_task = total_cost / len(self.tasks) if self.total_tasks > 0 else 0
-        
-        return {
-            "total_cost": round(total_cost, 4),
-            "average_cost_per_task": round(avg_cost_per_task, 4),
-            "cost_distribution": {
-                task.task_name: round(task.cost or 0, 4)
-                for task in self.tasks.values()
-            }
-        }
+        self._initialized = True
+        logger.info("Initialized built-in metrics")

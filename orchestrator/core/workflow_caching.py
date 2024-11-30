@@ -1,210 +1,276 @@
-import json
-import time
-from typing import Any, Optional, Dict, List
 from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional, Set
 import hashlib
-import threading
+import json
 from pathlib import Path
+import pickle
+import logging
+from orchestrator.core.workflow_status import WorkflowStatus
+from orchestrator.core.workflow_metrics import WorkflowMetrics
 
-from orchestrator.core.result_cache import ResultCache
-from orchestrator.monitoring.workflow_metrics_collector import WorkflowMetricsCollector
+logger = logging.getLogger(__name__)
 
-
-class WorkflowCachingManager:
-    """Manages caching layer for workflow results with monitoring integration."""
-    
-    def __init__(self, cache_dir: str = "cache"):
+class WorkflowCache:
+    def __init__(self, cache_dir: str = "cache/workflows", ttl_hours: int = 24):
         self.cache_dir = Path(cache_dir)
-        self.cache_dir.mkdir(exist_ok=True)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.ttl_hours = ttl_hours
+        self._workflows: Dict[str, Dict[str, Any]] = {}
+        self._load_cache()
         
-        self.result_cache = ResultCache()
-        self.metrics_collector = WorkflowMetricsCollector()
-        
-        self.active_caches: Dict[str, Any] = {}
-        self.cache_lock = threading.Lock()
-        
-        self.cache_ttl = 3600  # 1 hour default TTL
-        self.max_cache_size = 1000  # Maximum number of cached items
-        
-    def cache_workflow_result(self, workflow_id: str, result: Any, 
-                            execution_time: float, metadata: Optional[Dict] = None) -> bool:
-        """Cache workflow execution results with performance metrics."""
-        try:
-            cache_key = f"workflow_{workflow_id}"
-            
-            cache_entry = {
-                'workflow_id': workflow_id,
-                'result': result,
-                'execution_time': execution_time,
-                'timestamp': datetime.now().isoformat(),
-                'metadata': metadata or {},
-                'cache_hash': self._generate_cache_hash(result)
-            }
-            
-            with self.cache_lock:
-                self.active_caches[cache_key] = cache_entry
-                
-                # Store in persistent cache if configured
-                try:
-                    self.result_cache.set(cache_key, cache_entry, ttl=self.cache_ttl)
-                except Exception as e:
-                    self.metrics_collector.increment_cache_errors()
-                    return False
-                
-                # Update metrics
-                self.metrics_collector.record_cache_hit_rate_workflow(
-                    workflow_id, cache_key in self.active_caches
-                )
-                
-                return True
-                
-        except Exception as e:
-            self.metrics_collector.increment_cache_errors()
-            return False
+    def _get_cache_key(self, workflow_id: str, step_name: str) -> str:
+        content = f"{workflow_id}:{step_name}:{datetime.now().strftime('%Y%m%d')}"
+        return hashlib.sha256(content.encode()).hexdigest()
     
-    def get_cached_workflow_result(self, workflow_id: str, 
-                                 request_metadata: Optional[Dict] = None) -> Optional[Any]:
-        """Retrieve cached workflow result if available and valid."""
-        try:
-            cache_key = f"workflow_{workflow_id}"
-            
-            with self.cache_lock:
-                if cache_key in self.active_caches:
-                    cached_entry = self.active_caches[cache_key]
-                    
-                    # Check if cache entry is too old
-                    cache_time = datetime.fromisoformat(cached_entry['timestamp'])
-                    if datetime.now() - cache_time > timedelta(seconds=self.cache_ttl):
-                        del self.active_caches[cache_key]
-                        return None
-                    
-                    # Update metrics
-                    self.metrics_collector.record_cache_lookup(cached_entry['workflow_id'])
-                    
-                    return cached_entry['result']
-                
-                # Check persistent cache
-                try:
-                    cached_entry = self.result_cache.get(cache_key)
-                    if cached_entry and self._validate_cache_entry(cached_entry, request_metadata):
-                        # Move to active cache for better performance
-                        self.active_caches[cache_key] = cached_entry
-                        return cached_entry['result']
-                except Exception:
-                    pass
-                    
-                return None
-                
-        except Exception as e:
-            self.metrics_collector.increment_cache_errors()
-            return None
+    def _get_workflow_cache_key(self, workflow_id: str) -> str:
+        content = f"workflow:{workflow_id}:{datetime.now().strftime('%Y%m%d')}"
+        return hashlib.sha256(content.encode()).hexdigest()
     
-    def clear_workflow_cache(self, workflow_id: Optional[str] = None) -> bool:
-        """Clear cached results for specific workflow or all workflows."""
-        try:
-            with self.cache_lock:
-                if workflow_id:
-                    cache_key = f"workflow_{workflow_id}"
-                    if cache_key in self.active_caches:
-                        del self.active_caches[cache_key]
-                    # Also clear from persistent cache
-                    try:
-                        self.result_cache.delete(cache_key)
-                    except:
-                        pass
-                else:
-                    self.active_caches.clear()
-                    # Clear all persistent cache entries (expensive but safe)
-                    all_entries = self.result_cache.get_all_keys()
-                    for key in all_entries:
-                        if key.startswith('workflow_'):
-                            try:
-                                self.result_cache.delete(key)
-                            except:
-                                pass
-                
-                self.metrics_collector.record_cache_clear_workflow(workflow_id)
-                return True
-                
-        except Exception as e:
-            self.metrics_collector.increment_cache_errors()
-            return False
-    
-    def cleanup_expired_caches(self) -> int:
-        """Remove expired cache entries and return count removed."""
-        removed_count = 0
+    def _clean_expired_entries(self):
         current_time = datetime.now()
+        expired_keys = []
         
-        try:
-            with self.cache_lock:
-                expired_keys = []
-                for cache_key, entry in self.active_caches.items():
-                    cache_time = datetime.fromisoformat(entry['timestamp'])
-                    if current_time - cache_time > timedelta(seconds=self.cache_ttl):
-                        expired_keys.append(cache_key)
-                
-                for key in expired_keys:
-                    del self.active_caches[key]
-                    removed_count += 1
-                
-                self.metrics_collector.record_cache_cleanup(removed_count)
-                
-            # Also cleanup in persistent cache
+        for key, data in self._workflows.items():
+            last_access = data.get('last_access')
+            if last_access:
+                last_access_time = datetime.fromisoformat(last_access)
+                if (current_time - last_access_time).total_seconds() > (self.ttl_hours * 3600):
+                    expired_keys.append(key)
+        
+        for key in expired_keys:
+            del self._workflows[key]
+            logger.info(f"Removed expired cache entry: {key[:8]}...")
+    
+    def _load_cache(self):
+        cache_file = self.cache_dir / "cache_data.pkl"
+        if cache_file.exists():
             try:
-                for cache_key in self.result_cache.get_all_keys():
-                    try:
-                        entry = self.result_cache.get(cache_key)
-                        cache_time = datetime.fromisoformat(entry['timestamp'])
-                        if current_time - cache_time > timedelta(seconds=self.cache_ttl):
-                            self.result_cache.delete(cache_key)
-                            removed_count += 1
-                    except:
-                        pass
-            except:
-                pass
+                with open(cache_file, 'rb') as f:
+                    self._workflows = pickle.load(f)
+                self._clean_expired_entries()
+                logger.info(f"Loaded {len(self._workflows)} cache entries")
+            except Exception as e:
+                logger.error(f"Failed to load cache: {e}")
+                self._workflows = {}
+    
+    def _save_cache(self):
+        cache_file = self.cache_dir / "cache_data.pkl"
+        try:
+            with open(cache_file, 'wb') as f:
+                pickle.dump(self._workflows, f)
+            logger.debug(f"Saved {len(self._workflows)} cache entries")
+        except Exception as e:
+            logger.error(f"Failed to save cache: {e}")
+    
+    def get_workflow_result(self, workflow_id: str, step_name: str) -> Optional[Any]:
+        cache_key = self._get_cache_key(workflow_id, step_name)
+        workflow_cache_key = self._get_workflow_cache_key(workflow_id)
+        
+        if workflow_cache_key in self._workflows and cache_key in self._workflows[workflow_cache_key]['step_cache']:
+            cache_entry = self._workflows[workflow_cache_key]['step_cache'][cache_key]
+            current_time = datetime.now()
+            
+            if (current_time - datetime.fromisoformat(cache_entry['timestamp'])).total_seconds() < (self.ttl_hours * 3600):
+                logger.debug(f"Cache hit for workflow {workflow_id}, step {step_name}")
+                return cache_entry['result']
+            else:
+                logger.debug(f"Cache expired for workflow {workflow_id}, step {step_name}")
+                self._remove_cached_result(workflow_id, step_name)
+        
+        return None
+    
+    def set_workflow_result(self, workflow_id: str, step_name: str, result: Any, 
+                          metadata: Optional[Dict[str, Any]] = None):
+        workflow_cache_key = self._get_workflow_cache_key(workflow_id)
+        
+        if workflow_cache_key not in self._workflows:
+            self._workflows[workflow_cache_key] = {
+                'step_cache': {},
+                'created_at': datetime.now().isoformat(),
+                'last_access': datetime.now().isoformat()
+            }
+        
+        cache_key = self._get_cache_key(workflow_id, step_name)
+        self._workflows[workflow_cache_key]['step_cache'][cache_key] = {
+            'result': result,
+            'timestamp': datetime.now().isoformat(),
+            'step_name': step_name
+        }
+        
+        self._workflows[workflow_cache_key]['last_access'] = datetime.now().isoformat()
+        
+        self._save_cache()
+        logger.debug(f"Cached result for workflow {workflow_id}, step {step_name}")
+    
+    def _remove_cached_result(self, workflow_id: str, step_name: str):
+        workflow_cache_key = self._get_workflow_cache_key(workflow_id)
+        cache_key = self._get_cache_key(workflow_id, step_name)
+        
+        if workflow_cache_key in self._workflows:
+            if cache_key in self._workflows[workflow_cache_key]['step_cache']:
+                del self._workflows[workflow_cache_key]['step_cache'][cache_key]
                 
-        except Exception:
-            pass
-            
-        return removed_count
+                if not self._workflows[workflow_cache_key]['step_cache']:
+                    del self._workflows[workflow_cache_key]
     
-    def _generate_cache_hash(self, data: Any) -> str:
-        """Generate hash for cache integrity verification."""
-        try:
-            data_str = json.dumps(data, sort_keys=True, default=str)
-            return hashlib.md5(data_str.encode()).hexdigest()[:16]
-        except:
-            return "invalid"
+    def get_workflow_step_cache(self, workflow_id: str) -> Dict[str, Any]:
+        workflow_cache_key = self._get_workflow_cache_key(workflow_id)
+        if workflow_cache_key in self._workflows:
+            return self._workflows[workflow_cache_key]['step_cache'].copy()
+        return {}
     
-    def _validate_cache_entry(self, entry: Dict[str, Any], 
-                            request_metadata: Optional[Dict]) -> bool:
-        """Validate cached entry integrity."""
+    def clear_workflow_cache(self, workflow_id: str):
+        workflow_cache_key = self._get_workflow_cache_key(workflow_id)
+        if workflow_cache_key in self._workflows:
+            del self._workflows[workflow_cache_key]
+            self._save_cache()
+            logger.info(f"Cleared cache for workflow {workflow_id}")
+    
+    def clear_all_cache(self):
+        self._workflows.clear()
+        cache_file = self.cache_dir / "cache_data.pkl"
+        if cache_file.exists():
+            cache_file.unlink()
+        logger.info("Cleared all workflow cache")
+    
+    def get_cache_stats(self) -> Dict[str, Any]:
+        total_entries = 0
+        total_size = 0
+        
+        for workflow_data in self._workflows.values():
+            total_entries += len(workflow_data.get('step_cache', {}))
+            total_size += sum(sys.getsizeof(result) for result in workflow_data.get('step_cache', {}).values())
+        
+        return {
+            'total_entries': total_entries,
+            'total_size_bytes': total_size,
+            'total_size_mb': round(total_size / (1024 * 1024), 2),
+            'workflow_count': len(self._workflows)
+        }
+
+class ResultCache:
+    def __init__(self, cache_dir: str = "cache/results", ttl_hours: int = 48):
+        self.cache_dir = Path(cache_dir)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.ttl_hours = ttl_hours
+        self._results: Dict[str, Dict[str, Any]] = {}
+        self._load_cache()
+        
+    def _get_cache_key(self, result_key: str, content_hash: str) -> str:
+        return f"{result_key}:{content_hash}"
+    
+    def _load_cache(self):
+        cache_file = self.cache_dir / "result_cache.pkl"
+        if cache_file.exists():
+            try:
+                with open(cache_file, 'rb') as f:
+                    self._results = pickle.load(f)
+                logger.info(f"Loaded {len(self._results)} result cache entries")
+            except Exception as e:
+                logger.error(f"Failed to load result cache: {e}")
+                self._results = {}
+    
+    def _save_cache(self):
+        cache_file = self.cache_dir / "result_cache.pkl"
         try:
-            if not entry or 'cache_hash' not in entry:
-                return False
+            with open(cache_file, 'wb') as f:
+                pickle.dump(self._results, f)
+            logger.debug(f"Saved {len(self._results)} result cache entries")
+        except Exception as e:
+            logger.error(f"Failed to save result cache: {e}")
+    
+    def store_result(self, result_key: str, result_data: Any, metadata: Optional[Dict[str, Any]] = None) -> str:
+        import hashlib
+        
+        content = json.dumps(result_data, default=str).encode()
+        content_hash = hashlib.sha256(content).hexdigest()
+        cache_key = self._get_cache_key(result_key, content_hash)
+        
+        self._results[cache_key] = {
+            'result_data': result_data,
+            'result_key': result_key,
+            'content_hash': content_hash,
+            'metadata': metadata or {},
+            'timestamp': datetime.now().isoformat(),
+            'access_count': 0
+        }
+        
+        self._save_cache()
+        logger.debug(f"Stored result: {result_key} (hash: {content_hash[:8]}...)")
+        
+        return content_hash
+    
+    def retrieve_result(self, result_key: str, content_hash: str) -> Optional[Any]:
+        cache_key = self._get_cache_key(result_key, content_hash)
+        
+        if cache_key in self._results:
+            entry = self._results[cache_key]
+            current_time = datetime.now()
             
-            if request_metadata:
-                expected_hash = self._generate_cache_hash(entry.get('result', {}))
-                return entry['cache_hash'] == expected_hash
-            
-            return True
-            
-        except:
-            return False
-
-
-# Global cache manager instance
-_workflow_cache_manager = None
-
-def get_workflow_cache_manager() -> WorkflowCachingManager:
-    """Get global workflow caching manager instance."""
-    global _workflow_cache_manager
-    if _workflow_cache_manager is None:
-        _workflow_cache_manager = WorkflowCachingManager()
-    return _workflow_cache_manager
-
-def init_workflow_cache_manager(cache_dir: str = "cache") -> WorkflowCachingManager:
-    """Initialize global workflow caching manager."""
-    global _workflow_cache_manager
-    _workflow_cache_manager = WorkflowCachingManager(cache_dir)
-    return _workflow_cache_manager
+            if (current_time - datetime.fromisoformat(entry['timestamp'])).total_seconds() < (self.ttl_hours * 3600):
+                entry['access_count'] += 1
+                logger.debug(f"Retrieved cached result: {result_key}")
+                return entry['result_data']
+            else:
+                logger.debug(f"Result expired: {result_key}")
+                del self._results[cache_key]
+                self._save_cache()
+        
+        return None
+    
+    def search_results(self, result_key_pattern: str) -> List[Dict[str, Any]]:
+        import re
+        results = []
+        pattern = re.compile(result_key_pattern, re.IGNORECASE)
+        
+        for cache_key, entry in self._results.items():
+            if pattern.match(entry['result_key']):
+                results.append({
+                    'cache_key': cache_key,
+                    'result_key': entry['result_key'],
+                    'timestamp': entry['timestamp'],
+                    'access_count': entry['access_count'],
+                    'metadata': entry['metadata']
+                })
+        
+        return sorted(results, key=lambda x: x['access_count'], reverse=True)
+    
+    def get_result_stats(self) -> Dict[str, Any]:
+        total_results = len(self._results)
+        total_accesses = sum(entry['access_count'] for entry in self._results.values())
+        unique_keys = len(set(entry['result_key'] for entry in self._results.values()))
+        
+        return {
+            'total_results': total_results,
+            'total_accesses': total_accesses,
+            'unique_keys': unique_keys,
+            'average_accesses': round(total_accesses / total_results, 2) if total_results > 0 else 0
+        }
+    
+    def clear_expired_results(self):
+        current_time = datetime.now()
+        expired_keys = []
+        
+        for cache_key, entry in self._results.items():
+            if (current_time - datetime.fromisoformat(entry['timestamp'])).total_seconds() > (self.ttl_hours * 3600):
+                expired_keys.append(cache_key)
+        
+        for key in expired_keys:
+            del self._results[key]
+            logger.info(f"Removed expired result: {key[:8]}...")
+        
+        if expired_keys:
+            self._save_cache()
+    
+    def clear_all_results(self):
+        self._results.clear()
+        cache_file = self.cache_dir / "result_cache.pkl"
+        if cache_file.exists():
+            cache_file.unlink()
+        logger.info("Cleared all result cache")
+    
+    def get_cache_file_size(self) -> int:
+        cache_file = self.cache_dir / "result_cache.pkl"
+        if cache_file.exists():
+            return cache_file.stat().st_size
+        return 0
