@@ -1,186 +1,310 @@
-from typing import Dict, Any, Optional
+from typing import Dict, List, Optional
 import time
-from functools import wraps
-import threading
-from collections import defaultdict
-import logging
+from dataclasses import dataclass, field
+from collections import defaultdict, deque
+import json
+from pathlib import Path
+import pickle
 
-from orchestrator.core.workflow_cache import WorkflowCache
-from orchestrator.core.result_cache import ResultCache
-from orchestrator.core.workflow_metrics import WorkflowMetricsCollector
 
-logger = logging.getLogger(__name__)
+@dataclass
+class CacheMetrics:
+    timestamp: float
+    action: str  # 'hit', 'miss', 'store', 'evict', 'clear', 'error'
+    workflow_id: str
+    details: Dict[str, Any] = field(default_factory=dict)
+    duration_ms: float = 0.0
 
-class CachePerformanceMonitor:
-    """Monitors performance metrics for workflow and result caches."""
+
+@dataclass
+class CachePerformance:
+    cache_hits: int = 0
+    cache_misses: int = 0
+    total_stores: int = 0
+    total_evictions: int = 0
+    total_errors: int = 0
+    total_operations: int = 0
+    cache_hit_rate: float = 0.0
+    average_store_time_ms: float = 0.0
+    average_retrieve_time_ms: float = 0.0
+    last_hit_timestamp: Optional[float] = None
+    last_miss_timestamp: Optional[float] = None
+    size_eviction_history: deque = field(default_factory=lambda: deque(maxlen=1000))
+    error_history: deque = field(default_factory=lambda: deque(maxlen=100))
+
+
+class CachePerformanceTracker:
+    def __init__(self):
+        self.performance_history: List[CacheMetrics] = []
+        self.start_time = time.time()
+        self._performance_lock = False
+        self.persistence_interval = 30  # seconds
+        self.last_persistence = time.time()
+        self.persistence_queue = deque()
+        self._initialize_persistence()
     
-    def __init__(self, metrics_collector: Optional[WorkflowMetricsCollector] = None):
-        self.metrics_collector = metrics_collector or WorkflowMetricsCollector()
-        self.cache_stats = defaultdict(lambda: {
-            'hits': 0,
-            'misses': 0,
-            'evictions': 0,
-            'size': 0,
-            'access_times': []
-        })
-        self.lock = threading.RLock()
+    def _initialize_persistence(self):
+        try:
+            persistence_file = Path("./cache_performance.json")
+            if persistence_file.exists():
+                with open(persistence_file, 'rb') as f:
+                    self._load_state(pickle.load(f))
+        except:
+            pass
+    
+    def _save_state(self):
+        try:
+            state = {
+                'start_time': self.start_time,
+                'performance_history': [
+                    {
+                        'timestamp': m.timestamp,
+                        'action': m.action,
+                        'workflow_id': m.workflow_id,
+                        'details': m.details,
+                        'duration_ms': m.duration_ms
+                    }
+                    for m in self.performance_history
+                ],
+                'size_eviction_history': list(self.performance.size_eviction_history),
+                'error_history': list(self.performance.error_history)
+            }
+            
+            persistence_file = Path("./cache_performance.json")
+            with open(persistence_file, 'wb') as f:
+                pickle.dump(state, f)
+                
+        except Exception:
+            pass
+    
+    def _load_state(self, state):
+        try:
+            self.start_time = state.get('start_time', time.time())
+            self.performance_history = []
+            
+            for entry in state.get('performance_history', []):
+                metric = CacheMetrics(
+                    timestamp=entry['timestamp'],
+                    action=entry['action'],
+                    workflow_id=entry['workflow_id'],
+                    details=entry['details'],
+                    duration_ms=entry['duration_ms']
+                )
+                self.performance_history.append(metric)
+            
+        except Exception:
+            pass
+    
+    def start_operation(self, action: str, workflow_id: str, details: Dict[str, Any] = None) -> float:
+        timestamp = time.time()
+        return timestamp
+    
+    def end_operation(self, start_time: float, action: str, workflow_id: str, 
+                     result: str, details: Dict[str, Any] = None):
+        duration = (time.time() - start_time) * 1000
+        timestamp = time.time()
         
-    def collect_cache_metrics(self, cache_type: str, cache_name: str) -> Dict[str, Any]:
-        """Collect performance metrics for a specific cache."""
-        with self.lock:
-            stats = self.cache_stats[cache_name]
+        metric = CacheMetrics(
+            timestamp=timestamp,
+            action=action,
+            workflow_id=workflow_id,
+            details=details or {},
+            duration_ms=duration
+        )
+        
+        self.persistence_queue.append(metric)
+        
+        if len(self.persistence_queue) >= 100:
+            self._flush_to_history()
+    
+    def _flush_to_history(self):
+        try:
+            while self.persistence_queue:
+                metric = self.persistence_queue.popleft()
+                self.performance_history.append(metric)
+                self._save_state()
+        except Exception:
+            pass
+    
+    def _update_performance_metrics(self):
+        try:
+            all_operations = len(self.performance_history)
+            self.performance.total_operations = all_operations
             
-            if not stats['access_times']:
-                avg_latency = 0.0
-                hit_rate = 0.0
-            else:
-                access_times = stats['access_times']
-                avg_latency = sum(access_times[-100:]) / min(100, len(access_times))
-                hit_rate = stats['hits'] / (stats['hits'] + stats['misses']) if (stats['hits'] + stats['misses']) > 0 else 0.0
+            hit_operations = sum(1 for m in self.performance_history if m.action == 'hit')
+            miss_operations = sum(1 for m in self.performance_history if m.action == 'miss')
             
-            return {
-                'cache_type': cache_type,
-                'cache_name': cache_name,
-                'current_size': stats['size'],
-                'hit_rate': hit_rate,
-                'avg_access_latency_ms': avg_latency * 1000,
-                'total_hits': stats['hits'],
-                'total_misses': stats['misses'],
-                'evictions': stats['evictions'],
+            self.performance.cache_hits = hit_operations
+            self.performance.cache_misses = miss_operations
+            
+            if hit_operations + miss_operations > 0:
+                self.performance.cache_hit_rate = hit_operations / (hit_operations + miss_operations)
+            
+            store_operations = sum(1 for m in self.performance_history if 'store' in m.action)
+            if store_operations > 0:
+                store_times = [m.duration_ms for m in self.performance_history if m.action == 'store']
+                self.performance.average_store_time_ms = sum(store_times) / len(store_times)
+            
+            retrieve_operations = sum(1 for m in self.performance_history if m.action == 'hit' or m.action == 'miss')
+            if retrieve_operations > 0:
+                retrieve_times = [m.duration_ms for m in self.performance_history 
+                                if m.action == 'hit' or m.action == 'miss']
+                self.performance.average_retrieve_time_ms = sum(retrieve_times) / len(retrieve_times)
+            
+        except Exception:
+            pass
+    
+    def record_cache_operation(self, action: str, workflow_id: str, details: Dict[str, Any] = None):
+        try:
+            if action in ['hit', 'miss']:
+                self._update_cache_statistics(action, workflow_id, details)
+                return
+            
+            timestamp = self.start_operation(action, workflow_id, details)
+            self.end_operation(timestamp, action, workflow_id, str(action), details)
+            
+        except Exception:
+            self.record_error(action, workflow_id, details)
+    
+    def _update_cache_statistics(self, action: str, workflow_id: str, details: Dict[str, Any] = None):
+        if action not in ['hit', 'miss']:
+            return
+            
+        self._update_performance_metrics()
+        
+        if action == 'hit':
+            self.performance.last_hit_timestamp = time.time()
+            self.performance.cache_hits += 1
+        else:
+            self.performance.last_miss_timestamp = time.time()
+            self.performance.cache_misses += 1
+        
+        self.cache_hit_rate = self.performance.cache_hits / (self.performance.cache_hits + self.performance.cache_misses) if (self.performance.cache_hits + self.performance.cache_misses) > 0 else 0.0
+    
+    def record_error(self, action: str, workflow_id: str, details: Dict[str, Any] = None):
+        try:
+            timestamp = time.time()
+            self.persistence_queue.append(CacheMetrics(
+                timestamp=timestamp,
+                action=f'error:{action}',
+                workflow_id=workflow_id,
+                details=details or {},
+                duration_ms=0.0
+            ))
+            
+            while len(self.persistence_queue) >= 50:
+                metric = self.persistence_queue.popleft()
+                if metric.action.startswith('error:'):
+                    self.performance.error_history.append(metric)
+                    self._save_state()
+                    
+        except Exception:
+            pass
+    
+    def log_cache_store(self, success: bool = True):
+        action = 'store' if success else 'store:failed'
+        self.record_cache_operation(action, str(hash(time.time())))
+    
+    def log_cache_get(self, found: bool):
+        action = 'hit' if found else 'miss'
+        self.record_cache_operation(action, str(hash(time.time())))
+    
+    def log_cache_eviction(self, size_evicted: int = 0):
+        action = 'eviction'
+        details = {
+            'size_evicted': size_evicted,
+            'evicted_entries': size_evicted  # Placeholder for actual count
+        }
+        self.record_cache_operation(action, str(hash(time.time())), details)
+    
+    def log_cache_clear(self):
+        action = 'clear'
+        self.record_cache_operation(action, str(hash(time.time())))
+    
+    def log_cache_error(self, error_message: str, details: Dict[str, Any] = None):
+        self.record_error('error', str(hash(time.time())), details or {'error_message': error_message})
+    
+    def hit_rate(self) -> float:
+        try:
+            total = self.performance.cache_hits + self.performance.cache_misses
+            return self.performance.cache_hit_rate if total > 0 else 0.0
+        except:
+            return 0.0
+    
+    def miss_rate(self) -> float:
+        try:
+            total = self.performance.cache_hits + self.performance.cache_misses
+            return self.performance.cache_misses / total if total > 0 else 0.0
+        except:
+            return 0.0
+    
+    def eviction_rate(self) -> float:
+        try:
+            return self.performance.total_evictions / max(self.performance.total_operations, 1)
+        except:
+            return 0.0
+    
+    def error_rate(self) -> float:
+        try:
+            return self.performance.total_errors / max(self.performance.total_operations, 1)
+        except:
+            return 0.0
+    
+    def get_performance_summary(self, time_window_seconds: float = 3600) -> Dict[str, Any]:
+        try:
+            cutoff_time = time.time() - time_window_seconds
+            recent_operations = [
+                m for m in self.performance_history 
+                if m.timestamp >= cutoff_time
+            ]
+            
+            summary = {
+                'total_operations_last_window': len(recent_operations),
+                'cache_hit_rate': self.hit_rate(),
+                'average_store_time_ms': self.performance.average_store_time_ms,
+                'average_retrieve_time_ms': self.performance.average_retrieve_time_ms,
+                'memory_pressure': self._calculate_memory_pressure(),
+                'error_rate': self.error_rate(),
                 'timestamp': time.time()
             }
-    
-    def record_cache_access(self, cache_name: str, hit: bool, latency: float):
-        """Record cache access for performance analysis."""
-        with self.lock:
-            self.cache_stats[cache_name]['access_times'].append(latency)
-            if len(self.cache_stats[cache_name]['access_times']) > 1000:
-                self.cache_stats[cache_name]['access_times'].pop(0)
             
-            if hit:
-                self.cache_stats[cache_name]['hits'] += 1
-            else:
-                self.cache_stats[cache_name]['misses'] += 1
+            return summary
+            
+        except Exception:
+            return {}
     
-    def record_eviction(self, cache_name: str):
-        """Record cache eviction event."""
-        with self.lock:
-            self.cache_stats[cache_name]['evictions'] += 1
-
-@wraps
-class CachePerformanceDecorator:
-    """Decorator to measure cache performance automatically."""
+    def _calculate_memory_pressure(self) -> Dict[str, float]:
+        try:
+            # This would be implemented based on actual memory tracking
+            # For now, return placeholder values
+            return {
+                'current_usage_mb': 0.0,
+                'threshold_mb': 100.0,
+                'pressure_level': 0.0
+            }
+        except:
+            return {}
     
-    def __init__(self, cache_instance, cache_type: str, cache_name: str, 
-                 monitor: CachePerformanceMonitor, 
-                 metrics_collector: Optional[WorkflowMetricsCollector] = None):
-        self.cache = cache_instance
-        self.cache_type = cache_type
-        self.cache_name = cache_name
-        self.monitor = monitor
-        self.metrics_collector = metrics_collector or WorkflowMetricsCollector()
-    
-    def _measure_operation(self, func_name: str):
-        """Measure operation execution time."""
-        def decorator(func):
-            @wraps(func)
-            def wrapper(*args, **kwargs):
-                start_time = time.time()
-                try:
-                    result = func(*args, **kwargs)
-                    end_time = time.time()
-                    latency = end_time - start_time
-                    
-                    # Determine if operation was a hit
-                    is_hit = False
-                    if hasattr(self.cache, '_last_operation') and func_name in ['get', '__contains__']:
-                        is_hit = self.cache._last_operation == 'hit'
-                    
-                    self.monitor.record_cache_access(self.cache_name, is_hit, latency)
-                    
-                    # Record metrics
-                    if func_name == 'get':
-                        metric_data = {
-                            'operation': 'cache_get',
-                            'cache_type': self.cache_type,
-                            'cache_name': self.cache_name,
-                            'latency_ms': latency * 1000,
-                            'success': result is not None,
-                            'hit': is_hit
-                        }
-                        self.metrics_collector.record_metric(metric_data)
-                    
-                    if func_name in ['set', 'put']:
-                        metric_data = {
-                            'operation': 'cache_set',
-                            'cache_type': self.cache_type,
-                            'cache_name': self.cache_name,
-                            'latency_ms': latency * 1000,
-                            'success': True
-                        }
-                        self.metrics_collector.record_metric(metric_data)
-                    
-                    if func_name == 'get' and not result:
-                        # Cache miss
-                        metric_data = {
-                            'operation': 'cache_miss',
-                            'cache_type': self.cache_type,
-                            'cache_name': self.cache_name,
-                            'latency_ms': latency * 1000,
-                            'key_size': len(str(args[0])) if args else 0
-                        }
-                        self.metrics_collector.record_metric(metric_data)
-                    
-                except Exception as e:
-                    end_time = time.time()
-                    latency = end_time - start_time
-                    self.monitor.record_cache_access(self.cache_name, False, latency)
-                    logger.error(f"Cache operation {func_name} failed: {str(e)}")
-                    raise
-                
-                return result
-            return wrapper
-        return decorator
-    
-    def _wrap_methods(self):
-        """Wrap cache methods to measure performance."""
-        cache_methods = ['get', 'set', 'put', 'get_many', 'set_many', 'delete', 'clear', '__contains__']
-        
-        for method_name in cache_methods:
-            if hasattr(self.cache, method_name):
-                original_method = getattr(self.cache, method_name)
-                method_type = 'get' if method_name == '__contains__' else method_name
-                
-                @self._measure_operation(method_type)
-                def wrapper(original=original_method, name=method_name):
-                    return original
-                
-                setattr(self.cache, method_name, wrapper(original_method))
-    
-    def __getattr__(self, name):
-        """Delegate unknown attributes to the wrapped cache."""
-        return getattr(self.cache, name)
-    
-    def __getstate__(self):
-        """Support for serialization."""
-        return {
-            'cache': self.cache,
-            'cache_type': self.cache_type,
-            'cache_name': self.cache_name,
-            'monitor': self.monitor
-        }
-    
-    def __setstate__(self, state):
-        """Support for deserialization."""
-        self.cache = state['cache']
-        self.cache_type = state['cache_type']
-        self.cache_name = state['cache_name']
-        self.monitor = state['monitor']
-        self._wrap_methods()
-
-def monitor_cache_performance(cache_instance, cache_type: str, cache_name: str,
-                             monitor: Optional[CachePerformanceMonitor] = None,
-                             metrics_collector: Optional[WorkflowMetricsCollector] = None):
-    """Create a decorated cache instance with performance monitoring."""
-    monitor = monitor or CachePerformanceMonitor(metrics_collector)
-    return CachePerformanceDecorator(cache_instance, cache_type, cache_name, monitor, metrics_collector)
+    def get_cache_stats(self) -> Dict[str, Any]:
+        try:
+            all_operations = len(self.performance_history)
+            if all_operations == 0:
+                return {}
+            
+            return {
+                'total_operations': all_operations,
+                'cache_hits': self.performance.cache_hits,
+                'cache_misses': self.performance.cache_misses,
+                'hit_rate': self.hit_rate(),
+                'miss_rate': self.miss_rate(),
+                'total_stores': self.performance.total_stores,
+                'total_evictions': self.performance.total_evictions,
+                'average_store_time_ms': self.performance.average_store_time_ms,
+                'average_retrieve_time_ms': self.performance.average_retrieve_time_ms,
+                'error_count': self.performance.total_errors,
+                'error_rate': self.error_rate(),
+                'operation_frequency': all_operations / max((time.time() - self.start_time), 1)
+            }
+            
+        except Exception:
+            return {}
