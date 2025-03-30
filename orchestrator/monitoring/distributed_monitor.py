@@ -1,334 +1,428 @@
-"""
-Distributed monitoring agent for real-time metrics collection and aggregation
-across the orchestrator cluster.
-"""
-
+from typing import Dict, List, Optional, Any
 import asyncio
-import time
 import logging
-from typing import Dict, List, Any, Optional
-from dataclasses import dataclass, field
-from collections import defaultdict
-import threading
-import queue
-import json
-from datetime import datetime
+from datetime import datetime, timedelta
+from concurrent.futures import ThreadPoolExecutor
 
-try:
-    import zmq
-    from zmq.asyncio import Context as AsyncContext
-    ZMQ_AVAILABLE = True
-except ImportError:
-    ZMQ_AVAILABLE = False
-    raise ImportError("zeromq package required for distributed monitoring. Install with: pip install pyzmq")
-
-from ..core.workflow_metrics import WorkflowMetrics
-from ..core.workflow_status import WorkflowStatus
-from .workflow_metrics_collector import WorkflowMetricsCollector
-from .performance_analyzer import PerformanceAnalyzer
+from orchestrator.core.workflow_metrics import WorkflowMetrics
+from orchestrator.core.performance_optimizer import PerformanceOptimizer
+from orchestrator.core.workflow_cache import WorkflowCache
+from orchestrator.core.distributed_orchestrator import DistributedOrchestrator
 
 logger = logging.getLogger(__name__)
 
-@dataclass
-class MetricPoint:
-    """A single metric measurement point."""
-    timestamp: float
-    workflow_id: str
-    task_id: Optional[str]
-    metric_type: str  # 'performance', 'cost', 'reliability'
-    value: float
-    additional_data: Dict[str, Any] = field(default_factory=dict)
-
-@dataclass
-class AggregationWindow:
-    """Time window for metric aggregation."""
-    start_time: float
-    end_time: float
-    metrics: List[MetricPoint]
-    
-    def duration(self) -> float:
-        return self.end_time - self.start_time
-
 class DistributedMonitor:
-    """Monitors the orchestrator cluster and aggregates metrics."""
+    """
+    Monitors and manages distributed workflow execution across multiple nodes.
+    Provides centralized monitoring with node-specific insights and coordinated optimization.
+    """
     
-    def __init__(self, node_id: str, collector_port: int = 5556, aggregator_port: int = 5557):
-        if not ZMQ_AVAILABLE:
-            raise ImportError("zmq package required for distributed monitoring")
+    def __init__(self, orchestrator: DistributedOrchestrator):
+        self.orchestrator = orchestrator
+        self.nodes = orchestrator.get_nodes()
+        self.monitoring_tasks = {}
+        self.node_metrics: Dict[str, WorkflowMetrics] = {}
+        self.performance_optimizer = PerformanceOptimizer()
+        self.workflow_cache = WorkflowCache()
+        self.cache_performance = CachePerformanceAnalyzer()
         
-        self.node_id = node_id
-        self.collector_port = collector_port
-        self.aggregator_port = aggregator_port
+        self.executor = ThreadPoolExecutor(max_workers=len(self.nodes) + 2)
+        self.monitoring_interval = 30  # seconds
         
-        self._collector_running = False
-        self._aggregator_running = False
-        self._collector_thread: Optional[threading.Thread] = None
-        self._aggregator_thread: Optional[threading.Thread] = None
-        
-        # Metrics storage
-        self._raw_metrics: queue.Queue[MetricPoint] = queue.Queue()
-        self._aggregated_metrics: Dict[str, List[AggregationWindow]] = defaultdict(list)
-        
-        # Components
-        self._metrics_collector = WorkflowMetricsCollector()
-        self._performance_analyzer = PerformanceAnalyzer()
-        
-        # ZeroMQ context and sockets
-        self._zmq_ctx: Optional[AsyncContext] = None
-        self._collector_socket: Optional[zmq.Socket] = None
-        self._aggregator_socket: Optional[zmq.Socket] = None
-        self._publisher_socket: Optional[zmq.Socket] = None
-        
-        self._setup_zmq()
+        logger.info(f"Initialized DistributedMonitor for {len(self.nodes)} nodes")
     
-    def _setup_zmq(self):
-        """Initialize ZeroMQ sockets for distributed communication."""
-        self._zmq_ctx = AsyncContext()
+    async def start_monitoring(self):
+        """Start continuous monitoring of all distributed nodes."""
+        logger.info("Starting distributed workflow monitoring")
         
-        self._collector_socket = self._zmq_ctx.socket(zmq.PUB)
-        self._collector_socket.bind(f"tcp://*:5556")
+        # Start monitoring for each node
+        for node_id in self.nodes:
+            task = asyncio.create_task(self._monitor_node(node_id))
+            self.monitoring_tasks[node_id] = task
         
-        self._aggregator_socket = self._zmq_ctx.socket(zmq.PULL)
-        self._aggregator_socket.bind(f"tcp://*:5557")
+        # Start cache optimization monitoring
+        cache_task = asyncio.create_task(self._monitor_cache_performance())
+        self.monitoring_tasks['cache_optimizer'] = cache_task
         
-        self._publisher_socket = self._zmq_ctx.socket(zmq.PUB)
-        self._publisher_socket.bind(f"tcp://*:5558")
-        
-        # Subscribe to all metrics
-        self._publisher_socket.setsockopt(zmq.SUBSCRIBE, b"")
-        
-        logger.info(f"DistributedMonitor {self.node_id}: ZeroMQ setup complete")
+        # Start metrics aggregation
+        metrics_task = asyncio.create_task(self._aggregate_metrics())
+        self.monitoring_tasks['metrics_aggregator'] = metrics_task
     
-    def start(self):
-        """Start the distributed monitoring agent."""
-        if self._collector_running:
-            logger.warning("Collector already running")
-            return
-            
-        self._collector_running = True
-        self._aggregator_running = True
+    async def _monitor_node(self, node_id: str):
+        """Monitor a specific node and collect metrics."""
+        logger.info(f"Starting monitoring for node: {node_id}")
         
-        # Start collector thread
-        self._collector_thread = threading.Thread(
-            target=self._collector_worker,
-            daemon=True
-        )
-        self._collector_thread.start()
-        
-        # Start aggregator thread
-        self._aggregator_thread = threading.Thread(
-            target=self._aggregator_worker,
-            daemon=True
-        )
-        self._aggregator_thread.start()
-        
-        # Start async publisher task
-        asyncio.create_task(self._publisher_worker())
-        
-        logger.info(f"DistributedMonitor {self.node_id}: Started")
-    
-    def stop(self):
-        """Stop the distributed monitoring agent."""
-        self._collector_running = False
-        self._aggregator_running = False
-        
-        if self._collector_thread:
-            self._collector_thread.join(timeout=2.0)
-        
-        if self._aggregator_thread:
-            self._aggregator_thread.join(timeout=2.0)
-        
-        if self._zmq_ctx:
-            self._zmq_ctx.term()
-        
-        logger.info(f"DistributedMonitor {self.node_id}: Stopped")
-    
-    def _collector_worker(self):
-        """Worker thread for collecting metrics from local workflows."""
-        while self._collector_running:
+        while node_id in self.nodes:
             try:
-                # Collect metrics from all running workflows
-                workflows = self._metrics_collector.get_active_workflows()
+                node_metrics = await self._collect_node_metrics(node_id)
+                self.node_metrics[node_id] = node_metrics
                 
-                for workflow_id in workflows:
-                    metrics = self._metrics_collector.get_workflow_metrics(workflow_id)
-                    
-                    for metric_type, metric_data in metrics.items():
-                        for metric_point in metric_data:
-                            point = MetricPoint(
-                                timestamp=metric_point['timestamp'],
-                                workflow_id=workflow_id,
-                                task_id=metric_point.get('task_id'),
-                                metric_type=metric_type,
-                                value=metric_point['value'],
-                                additional_data=metric_point.get('additional_data', {})
-                            )
-                            self._raw_metrics.put(point)
+                # Check for performance issues
+                await self._analyze_node_performance(node_id, node_metrics)
                 
-                # Wait before next collection cycle
-                time.sleep(0.5)
+                await asyncio.sleep(self.monitoring_interval)
                 
             except Exception as e:
-                logger.error(f"Collector worker error: {e}")
-                time.sleep(1.0)
+                logger.error(f"Error monitoring node {node_id}: {e}")
+                await self._handle_node_failure(node_id)
+                break
+        
+        logger.warning(f"Stopped monitoring for node: {node_id}")
     
-    def _aggregator_worker(self):
-        """Worker thread for aggregating metrics from all nodes."""
-        while self._aggregator_running:
+    async def _collect_node_metrics(self, node_id: str) -> WorkflowMetrics:
+        """Collect comprehensive metrics from a specific node."""
+        try:
+            node_info = self.orchestrator.get_node_info(node_id)
+            
+            # Collect CPU metrics
+            cpu_usage = node_info.get('cpu_usage', 0)
+            
+            # Collect memory metrics
+            memory_info = node_info.get('memory_info', {})
+            memory_usage = memory_info.get('used', 0)
+            memory_total = memory_info.get('total', 1000000000)  # 1GB default
+            memory_percent = (memory_usage / memory_total) * 100 if memory_total > 0 else 0
+            
+            # Collect workflow metrics
+            active_workflows = len(self.orchestrator.get_active_workflows(node_id))
+            pending_workflows = len(self.orchestrator.get_pending_workflows(node_id))
+            
+            # Create metrics object
+            metrics = WorkflowMetrics(
+                node_id=node_id,
+                timestamp=datetime.now(),
+                cpu_usage=cpu_usage,
+                memory_usage=memory_usage,
+                memory_percent=memory_percent,
+                active_workflows=active_workflows,
+                pending_workflows=pending_workflows
+            )
+            
+            return metrics
+            
+        except Exception as e:
+            logger.error(f"Failed to collect metrics for node {node_id}: {e}")
+            raise
+    
+    async def _analyze_node_performance(self, node_id: str, metrics: WorkflowMetrics):
+        """Analyze node performance and trigger optimizations if needed."""
+        try:
+            # Check CPU usage threshold (80%)
+            if metrics.cpu_usage > 80:
+                logger.warning(f"High CPU usage on node {node_id}: {metrics.cpu_usage}%")
+                await self._optimize_node_workload(node_id)
+            
+            # Check memory usage threshold (85%)
+            if metrics.memory_percent > 85:
+                logger.warning(f"High memory usage on node {node_id}: {metrics.memory_percent}%")
+                await self._optimize_node_memory(node_id)
+            
+            # Check if node is overloaded
+            if metrics.active_workflows > 10:
+                logger.warning(f"Node {node_id} overloaded with {metrics.active_workflows} active workflows")
+                await self._redistribute_workflows(node_id)
+                
+        except Exception as e:
+            logger.error(f"Performance analysis failed for node {node_id}: {e}")
+    
+    async def _optimize_node_workload(self, node_id: str):
+        """Optimize workload distribution for an overloaded node."""
+        try:
+            logger.info(f"Optimizing workload for overloaded node: {node_id}")
+            
+            # Get active workflows on the node
+            active_workflows = self.orchestrator.get_active_workflows(node_id)
+            
+            # Find less loaded nodes for redistribution
+            candidates = [nid for nid in self.nodes if nid != node_id and 
+                         len(self.orchestrator.get_active_workflows(nid)) < 5]
+            
+            # Redistribute workflows if possible
+            if candidates:
+                for workflow_id in list(active_workflows)[:3]:  # Redistribute top 3
+                    if workflow_id in candidates:
+                        await self.orchestrator.migrate_workflow(workflow_id, node_id, candidates[0])
+                        logger.info(f"Migrated workflow {workflow_id} from {node_id} to {candidates[0]}")
+            
+        except Exception as e:
+            logger.error(f"Workload optimization failed for node {node_id}: {e}")
+    
+    async def _optimize_node_memory(self, node_id: str):
+        """Optimize memory usage on a node."""
+        try:
+            logger.info(f"Optimizing memory for node: {node_id}")
+            
+            # Clear workflow caches on the node
+            await self._clear_node_workflow_cache(node_id)
+            
+            # Trigger garbage collection if supported
+            await self.orchestrator.run_node_command(node_id, 'gc')
+            
+        except Exception as e:
+            logger.error(f"Memory optimization failed for node {node_id}: {e}")
+    
+    async def _redistribute_workflows(self, node_id: str):
+        """Redistribute workflows from an overloaded node."""
+        try:
+            logger.info(f"Redistributing workflows from overloaded node: {node_id}")
+            
+            # Identify workflows that can be moved
+            overloaded_workflows = self.orchestrator.get_active_workflows(node_id)
+            
+            # Find suitable target nodes
+            targets = [nid for nid in self.nodes if nid != node_id and 
+                      len(self.orchestrator.get_active_workflows(nid)) < 8]
+            
+            if targets:
+                for workflow_id in list(overloaded_workflows):
+                    if workflow_id not in targets:
+                        try:
+                            await self.orchestrator.migrate_workflow(workflow_id, node_id, targets[0])
+                            logger.info(f"Redistributed workflow {workflow_id} from {node_id} to {targets[0]}")
+                        except Exception as e:
+                            logger.error(f"Failed to redistribute workflow {workflow_id}: {e}")
+                            break
+            
+        except Exception as e:
+            logger.error(f"Workflow redistribution failed for node {node_id}: {e}")
+    
+    async def _monitor_cache_performance(self):
+        """Monitor cache performance across all nodes."""
+        logger.info("Starting cache performance monitoring")
+        
+        while True:
             try:
-                # Receive metrics from other nodes
-                message = self._aggregator_socket.recv_json(flags=zmq.NOBLOCK)
-                node_metrics = json.loads(message)
-                
-                for workflow_id, metrics in node_metrics.items():
-                    for metric_point in metrics:
-                        point = MetricPoint(
-                            timestamp=metric_point['timestamp'],
-                            workflow_id=metric_point['workflow_id'],
-                            task_id=metric_point.get('task_id'),
-                            metric_type=metric_point['metric_type'],
-                            value=metric_point['value'],
-                            additional_data=metric_point.get('additional_data', {})
-                        )
-                        self._raw_metrics.put(point)
-                
-            except zmq.Again:
-                # No incoming messages
-                pass
+                await self.cache_performance.analyze_cache_performance(self.nodes)
+                await asyncio.sleep(self.monitoring_interval * 2)
             except Exception as e:
-                logger.error(f"Aggregator worker error: {e}")
-                time.sleep(1.0)
+                logger.error(f"Cache monitoring error: {e}")
+                await asyncio.sleep(self.monitoring_interval)
     
-    async def _publisher_worker(self):
-        """Async worker for publishing aggregated metrics."""
-        while self._collector_running:
-            if not self._raw_metrics.empty():
-                try:
-                    # Aggregate metrics from last 5 seconds
-                    window_start = time.time() - 5.0
-                    window_end = time.time()
-                    
-                    # Collect raw metrics in time window
-                    window_metrics = []
-                    empty_point = None
-                    
-                    while not self._raw_metrics.empty():
-                        point = self._raw_metrics.get()
-                        if point.timestamp >= window_start:
-                            window_metrics.append(point)
-                        else:
-                            empty_point = point
-                            if window_metrics:
-                                break
-                    
-                    if window_metrics:
-                        # Aggregate metrics
-                        aggregated = self._aggregate_metrics(window_metrics)
-                        
-                        # Create aggregation window
-                        agg_window = AggregationWindow(
-                            start_time=window_start,
-                            end_time=window_end,
-                            metrics=window_metrics
-                        )
-                        
-                        # Store for current node
-                        node_key = f"node_{self.node_id}"
-                        self._aggregated_metrics[node_key].append(agg_window)
-                        
-                        # Publish aggregated metrics
-                        message = {
-                            'node_id': self.node_id,
-                            'metrics': aggregated,
-                            'timestamp': datetime.utcnow().isoformat()
-                        }
-                        
-                        self._publisher_socket.send_json(message)
-                        
-                        logger.debug(f"Published {len(aggregated)} aggregated metrics")
-                    
-                except Exception as e:
-                    logger.error(f"Publisher worker error: {e}")
-            
-            await asyncio.sleep(0.1)
-    
-    def _aggregate_metrics(self, metrics: List[MetricPoint]) -> List[Dict[str, Any]]:
-        """Aggregate raw metrics into summary statistics."""
-        aggregated = []
+    async def _aggregate_metrics(self):
+        """Aggregate metrics from all nodes for analysis."""
+        logger.info("Starting metrics aggregation")
         
-        # Group by workflow and metric type
-        groups = defaultdict(lambda: defaultdict(list))
+        while True:
+            try:
+                aggregated_metrics = self._create_aggregated_metrics()
+                await self._analyze_aggregated_metrics(aggregated_metrics)
+                await asyncio.sleep(self.monitoring_interval * 3)
+            except Exception as e:
+                logger.error(f"Metrics aggregation error: {e}")
+                await asyncio.sleep(self.monitoring_interval)
+    
+    def _create_aggregated_metrics(self) -> Dict[str, Any]:
+        """Create aggregated metrics from all node metrics."""
+        total_nodes = len(self.node_metrics)
+        total_active_workflows = sum(
+            metrics.active_workflows for metrics in self.node_metrics.values()
+        )
+        total_memory_usage = sum(
+            metrics.memory_usage for metrics in self.node_metrics.values()
+        )
+        total_cpu_usage = sum(
+            metrics.cpu_usage for metrics in self.node_metrics.values()
+        )
         
-        for metric in metrics:
-            key = (metric.workflow_id, metric.metric_type)
-            groups[key][metric.task_id or 'overall'].append(metric.value)
-        
-        for (workflow_id, metric_type), task_data in groups.items():
-            result = {
-                'workflow_id': workflow_id,
-                'metric_type': metric_type,
-                'count': len(task_data),
-                'min': min(task_data),
-                'max': max(task_data),
-                'avg': sum(task_data) / len(task_data),
-                'p50': self._percentile(task_data, 0.5),
-                'p90': self._percentile(task_data, 0.9),
-                'p95': self._percentile(task_data, 0.95),
-                'p99': self._percentile(task_data, 0.99),
-                'sum': sum(task_data)
-            }
-            
-            # Add task-specific breakdown if needed
-            task_breakdown = {}
-            for task_id, values in task_data.items():
-                if task_id != 'overall':
-                    task_breakdown[task_id] = {
-                        'min': min(values),
-                        'max': max(values),
-                        'avg': sum(values) / len(values)
-                    }
-            
-            if task_breakdown:
-                result['task_breakdown'] = task_breakdown
-            
-            aggregated.append(result)
-        
-        return aggregated
-    
-    def _percentile(self, values: List[float], percentile: float) -> float:
-        """Calculate percentile from sorted values."""
-        sorted_values = sorted(values)
-        index = int(len(sorted_values) * percentile)
-        return sorted_values[min(index, len(sorted_values) - 1)]
-    
-    def get_cluster_metrics(self, node_ids: Optional[List[str]] = None) -> Dict[str, List[Dict]]:
-        """Get aggregated metrics from the cluster."""
-        # This method would be called by the main orchestrator
-        # to get cluster-wide metric summaries
-        pass
-    
-    def analyze_performance(self, workflow_id: str) -> Dict[str, Any]:
-        """Perform performance analysis for a specific workflow."""
-        return self._performance_analyzer.analyze_workflow(workflow_id)
-    
-    def get_optimal_distribution(self, workflow_id: str) -> Dict[str, Any]:
-        """Get optimal task distribution across cluster for a workflow."""
-        # This would use cluster metrics to suggest optimal
-        # task distribution for load balancing
-        pass
-    
-    def health_check(self) -> Dict[str, Any]:
-        """Perform health check of the distributed monitor."""
         return {
-            'node_id': self.node_id,
-            'collector_running': self._collector_running,
-            'aggregator_running': self._aggregator_running,
-            'memory_usage': self._get_memory_usage(),
-            'queue_size': self._raw_metrics.qsize(),
-            'uptime': time.time() - getattr(self, '_start_time', time.time())
+            'timestamp': datetime.now(),
+            'total_nodes': total_nodes,
+            'total_active_workflows': total_active_workflows,
+            'total_memory_usage': total_memory_usage,
+            'average_cpu_usage': total_cpu_usage / total_nodes if total_nodes > 0 else 0,
+            'average_memory_percent': total_memory_usage / total_nodes if total_nodes > 0 else 0
         }
     
-    def _get_memory_usage(self) -> float:
-        """Get current memory usage in MB."""
-        import psutil
-        return psutil.Process().memory_info().rss / 1024 / 1024
+    async def _analyze_aggregated_metrics(self, metrics: Dict[str, Any]):
+        """Analyze aggregated metrics to detect system-wide issues."""
+        try:
+            # Check if system is approaching capacity
+            if metrics['average_cpu_usage'] > 75:
+                logger.warning(f"System approaching CPU capacity: {metrics['average_cpu_usage']:.1f}%")
+                await self._optimize_system_resources()
+            
+            # Check workflow density
+            if metrics['total_active_workflows'] > len(self.nodes) * 5:
+                logger.warning(f"High workflow density: {metrics['total_active_workflows']} active workflows")
+                await self._optimize_workflow_distribution()
+            
+        except Exception as e:
+            logger.error(f"Aggregated metrics analysis error: {e}")
+    
+    async def _optimize_system_resources(self):
+        """Optimize system-wide resources."""
+        logger.info("Optimizing system-wide resources")
+        
+        # Trigger cache optimization
+        await self.workflow_cache.optimize_all_caches(self.nodes)
+        
+        # Rebalance workload across nodes
+        await self._rebalance_system_workloads()
+    
+    async def _rebalance_system_workloads(self):
+        """Rebalance workloads across the entire system."""
+        try:
+            logger.info("Rebalancing system workloads")
+            
+            # Get metrics for each node
+            node_metrics = {}
+            for node_id in self.nodes:
+                node_metrics[node_id] = await self._collect_node_metrics(node_id)
+            
+            # Identify overloaded and underloaded nodes
+            overloaded_nodes = []
+            underloaded_nodes = []
+            
+            for node_id, metrics in node_metrics.items():
+                if metrics.active_workflows > 10:
+                    overloaded_nodes.append(node_id)
+                elif metrics.active_workflows < 3:
+                    underloaded_nodes.append(node_id)
+            
+            # Rebalance workflows
+            if overloaded_nodes and underloaded_nodes:
+                for overloaded in overloaded_nodes:
+                    for underloaded in underloaded_nodes:
+                        if len(overloaded_nodes) > 0 and len(underloaded_nodes) > 0:
+                            # Migrate one workflow from overloaded to underloaded
+                            workflows_to_migrate = self.orchestrator.get_active_workflows(overloaded)
+                            if workflows_to_migrate:
+                                workflow_id = list(workflows_to_migrate)[0]
+                                await self.orchestrator.migrate_workflow(
+                                    workflow_id, overloaded, underloaded
+                                )
+                                logger.info(f"Rebalanced workflow from {overloaded} to {underloaded}")
+                                
+                                # Clean up lists
+                                overloaded_nodes.remove(overloaded)
+                                underloaded_nodes.remove(underloaded)
+                                break
+                                
+        except Exception as e:
+            logger.error(f"System resource rebalance error: {e}")
+    
+    async def _optimize_workflow_distribution(self):
+        """Optimize workflow distribution across nodes."""
+        try:
+            logger.info("Optimizing workflow distribution")
+            
+            # Analyze current distribution
+            distribution = {}
+            total_workflows = 0
+            
+            for node_id in self.nodes:
+                active_count = len(self.orchestrator.get_active_workflows(node_id))
+                pending_count = len(self.orchestrator.get_pending_workflows(node_id))
+                distribution[node_id] = active_count + pending_count
+                total_workflows += distribution[node_id]
+            
+            # Identify overloaded nodes
+            overloaded_nodes = [nid for nid, count in distribution.items() 
+                              if count > total_workflows / len(self.nodes) * 1.5]
+            
+            # Optimize based on workload patterns
+            for node_id in overloaded_nodes:
+                await self._optimize_node_workload(node_id)
+                
+        except Exception as e:
+            logger.error(f"Workflow distribution optimization error: {e}")
+    
+    async def _handle_node_failure(self, node_id: str):
+        """Handle node failure and redistribute workloads."""
+        logger.warning(f"Handling node failure for: {node_id}")
+        
+        try:
+            # Migrate active workflows to healthy nodes
+            active_workflows = self.orchestrator.get_active_workflows(node_id)
+            healthy_nodes = [nid for nid in self.nodes if nid != node_id and not 
+                           await self.orchestrator.is_node_healthy(nid)]
+            
+            for workflow_id in list(active_workflows):
+                if healthy_nodes:
+                    target_node = healthy_nodes[0]
+                    await self.orchestrator.migrate_workflow(workflow_id, node_id, target_node)
+                    logger.info(f"Migrated workflow {workflow_id} from failed node {node_id} to {target_node}")
+            
+            # Remove the failed node from the list
+            if node_id in self.nodes:
+                self.nodes.remove(node_id)
+            
+            # Clean up node metrics
+            if node_id in self.node_metrics:
+                del self.node_metrics[node_id]
+                
+        except Exception as e:
+            logger.error(f"Node failure handling error for {node_id}: {e}")
+    
+    async def cleanup(self):
+        """Clean up monitoring resources."""
+        logger.info("Cleaning up distributed monitor")
+        
+        # Cancel monitoring tasks
+        for task in self.monitoring_tasks.values():
+            task.cancel()
+        
+        # Wait for tasks to complete
+        await asyncio.gather(*self.monitoring_tasks.values(), return_exceptions=True)
+        
+        # Shutdown thread pool
+        self.executor.shutdown(wait=True)
+
+
+class CachePerformanceAnalyzer:
+    """Analyzes cache performance and identifies optimization opportunities."""
+    
+    def __init__(self):
+        self.cache_hit_rate_threshold = 0.8
+        self.cache_miss_rate_threshold = 0.2
+    
+    async def analyze_cache_performance(self, nodes: List[str]):
+        """Analyze cache performance across all nodes."""
+        for node_id in nodes:
+            try:
+                node_cache_performance = await self._get_node_cache_performance(node_id)
+                await self._analyze_node_cache_performance(node_id, node_cache_performance)
+            except Exception as e:
+                logger.error(f"Cache performance analysis failed for node {node_id}: {e}")
+    
+    async def _get_node_cache_performance(self, node_id: str) -> Dict[str, Any]:
+        """Get cache performance metrics from a node."""
+        # This would interface with the actual cache monitoring system
+        # For now, return mock data
+        return {
+            'hit_rate': 0.85,
+            'miss_rate': 0.15,
+            'average_response_time': 0.001,
+            'cache_utilization': 0.75,
+            'memory_used_gb': 0.5
+        }
+    
+    async def _analyze_node_cache_performance(self, node_id: str, performance: Dict[str, Any]):
+        """Analyze cache performance for a specific node."""
+        hit_rate = performance['hit_rate']
+        
+        if hit_rate < self.cache_hit_rate_threshold:
+            logger.warning(f"Low cache hit rate on {node_id}: {hit_rate:.2%}")
+            # Trigger cache optimization
+            await self._optimize_node_cache(node_id)
+        elif hit_rate > 0.95:
+            logger.info(f"Excellent cache hit rate on {node_id}: {hit_rate:.2%}")
+        
+        # Check for memory usage
+        memory_used = performance['memory_used_gb']
+        if memory_used > 0.8:
+            logger.warning(f"High cache memory usage on {node_id}: {memory_used}GB")
+    
+    async def _optimize_node_cache(self, node_id: str):
+        """Optimize cache on a specific node."""
+        logger.info(f"Optimizing cache on node {node_id}")
+        # Implementation would trigger cache eviction and warming policies
+    
+    async def generate_optimization_report(self) -> Dict[str, Any]:
+        """Generate a comprehensive cache optimization report."""
+        report = {
+            'timestamp': datetime.now(),
+            'performance_summary': {},
+            'optimization_recommendations': []
+        }
+        return report
