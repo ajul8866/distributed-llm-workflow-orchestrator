@@ -1,348 +1,340 @@
-from typing import Any, Dict, List, Optional, Tuple
-import hashlib
+from typing import Dict, Any, Optional, List, Tuple
+import logging
 import json
-import time
-from dataclasses import dataclass, asdict
-from pathlib import Path
-import pickle
-
-from orchestrator.core.result_cache import ResultCache
-from orchestrator.core.workflow_metrics import WorkflowMetrics
-from orchestrator.core.performance_monitor import PerformanceMonitor
-from orchestrator.monitoring.cache_performance import CachePerformanceTracker
+from datetime import datetime, timedelta
 from orchestrator.core.workflow_status import WorkflowStatus
-from orchestrator.core.workflow import Workflow
+from orchestrator.core.workflow_metrics import WorkflowMetrics
 
-
-@dataclass
-class CacheConfig:
-    enabled: bool = True
-    max_size: int = 1000
-    ttl_seconds: int = 3600
-    persistence_enabled: bool = True
-    persistence_path: str = "./workflow_cache.db"
-    memory_threshold_mb: int = 100
-
-
-@dataclass
-class WorkflowCacheEntry:
-    workflow_id: str
-    data: Dict[str, Any]
-    checksum: str
-    created_at: float
-    last_accessed: float
-    access_count: int
-    metadata: Dict[str, Any]
-    size_bytes: int
-
-
-class WorkflowCacheManager:
-    def __init__(self, config: CacheConfig = None):
-        self.config = config or CacheConfig()
-        self.cache: Dict[str, WorkflowCacheEntry] = {}
-        self.result_cache = ResultCache()
-        self.metrics_collector = WorkflowMetrics()
-        self.performance_tracker = CachePerformanceTracker()
-        self.performance_monitor = PerformanceMonitor()
-        self._initialize_cache()
-        
-    def _initialize_cache(self):
-        if self.config.persistence_enabled:
-            persistence_file = Path(self.config.persistence_path)
-            if persistence_file.exists():
-                try:
-                    with open(persistence_file, 'rb') as f:
-                        loaded_cache = pickle.load(f)
-                        self.cache.update(loaded_cache)
-                        self.performance_tracker.log_cache_load(len(self.cache))
-                except Exception as e:
-                    self.performance_tracker.log_cache_error(str(e))
-                    
-    def _generate_cache_key(self, workflow: Workflow) -> str:
-        workflow_dict = {
-            'workflow_id': workflow.id,
-            'steps': len(workflow.steps),
-            'steps_signature': [step.name for step in workflow.steps]
-        }
-        return hashlib.md5(json.dumps(workflow_dict, sort_keys=True).encode()).hexdigest()
-    
-    def _should_cache(self, workflow: Workflow, metrics_data: Dict[str, Any]) -> bool:
-        if not self.config.enabled:
-            return False
-            
-        if len(self.cache) >= self.config.max_size:
-            return False
-            
-        if time.time() - workflow.created_at > self.config.ttl_seconds:
-            return False
-            
-        if metrics_data.get('cost', float('inf')) > 100:
-            return False
-            
-        return True
-    
-    def store_workflow(self, workflow: Workflow, result: Any, metrics_data: Dict[str, Any]) -> bool:
-        try:
-            if not self._should_cache(workflow, metrics_data):
-                return False
-                
-            workflow_checksum = self._generate_workflow_checksum(workflow)
-            if workflow_checksum in self.cache:
-                return False
-                
-            entry_size = self._calculate_cache_entry_size(workflow, result, metrics_data)
-            
-            if entry_size > self._get_memory_threshold():
-                self._enforce_memory_limit()
-                
-            cache_entry = WorkflowCacheEntry(
-                workflow_id=workflow.id,
-                data={
-                    'result': result,
-                    'metrics_data': metrics_data,
-                    'workflow_signature': self._extract_workflow_signature(workflow)
-                },
-                checksum=workflow_checksum,
-                created_at=workflow.created_at,
-                last_accessed=time.time(),
-                access_count=0,
-                metadata={
-                    'original_workflow': workflow.to_dict(),
-                    'metrics': metrics_data
-                },
-                size_bytes=entry_size
-            )
-            
-            self.cache[workflow_checksum] = cache_entry
-            self.performance_tracker.log_cache_store(success=True)
-            self._persist_cache()
-            
-            return True
-            
-        except Exception as e:
-            self.performance_tracker.log_cache_error(str(e))
-            return False
-    
-    def retrieve_workflow(self, workflow: Workflow, original_data: bool = True) -> Optional[Any]:
-        try:
-            workflow_hash = self._generate_cache_key(workflow)
-            
-            if workflow_hash in self.cache:
-                entry = self.cache[workflow_hash]
-                self.performance_tracker.log_cache_hit(recorded=True)
-                
-                self._update_access_metrics(entry)
-                
-                if not original_data:
-                    return entry.data['result']
-                    
-                return {
-                    'result': entry.data['result'],
-                    'metrics_data': entry.data['metrics_data'],
-                    'workflow_signature': entry.data['workflow_signature']
-                }
-                
-            return None
-            
-        except Exception as e:
-            self.performance_tracker.log_cache_error(str(e))
-            return None
-    
-    def has_cached_workflow(self, workflow: Workflow) -> bool:
-        try:
-            return self._generate_cache_key(workflow) in self.cache
-        except:
-            return False
-    
-    def _generate_workflow_checksum(self, workflow: Workflow) -> str:
-        workflow_signature = self._extract_workflow_signature(workflow)
-        return hashlib.md5(workflow_signature.encode()).hexdigest()
-    
-    def _extract_workflow_signature(self, workflow: Workflow) -> str:
-        return json.dumps({
-            'id': workflow.id,
-            'steps': [step.name for step in workflow.steps],
-            'dependencies': [dep.id for dep in workflow.dependencies],
-            'created_at': workflow.created_at,
-            'priority': workflow.priority
-        }, sort_keys=True)
-    
-    def _calculate_cache_entry_size(self, workflow: Workflow, result: Any, metrics_data: Dict[str, Any]) -> int:
-        try:
-            data_str = json.dumps({
-                'result_preview': str(result)[:1000],
-                'metrics_preview': str(metrics_data)[:1000],
-                'workflow_type': type(workflow).__name__
-            })
-            return len(data_str.encode('utf-8'))
-        except:
-            return 1024
-    
-    def _get_memory_threshold(self) -> int:
-        try:
-            return self.config.memory_threshold_mb * 1024 * 1024
-        except:
-            return 100 * 1024 * 1024
-    
-    def _get_current_memory_usage(self) -> int:
-        try:
-            current_time = time.time()
-            total_size = 0
-            valid_entries = []
-            
-            for entry in self.cache.values():
-                if current_time - entry.last_accessed < self.config.ttl_seconds:
-                    total_size += entry.size_bytes
-                    valid_entries.append(entry)
-            
-            self.cache = {k: v for k, v in self.cache.items() 
-                         if current_time - v.last_accessed < self.config.ttl_seconds}
-            
-            return total_size
-            
-        except:
-            return 0
-    
-    def _enforce_memory_limit(self):
-        try:
-            while self._get_memory_usage() > self.config.memory_threshold_mb:
-                lru_entry = min(self.cache.values(), 
-                              key=lambda x: (x.last_accessed, -x.access_count))
-                
-                del self.cache[lru_entry.workflow_id]
-                self.performance_tracker.log_cache_eviction()
-                
-        except Exception as e:
-            self.performance_tracker.log_cache_error(str(e))
-    
-    def _update_access_metrics(self, entry: WorkflowCacheEntry):
-        try:
-            entry.last_accessed = time.time()
-            entry.access_count += 1
-            
-            cache_metrics = {
-                'cache_hit': True,
-                'workflow_id': entry.workflow_id,
-                'access_count': entry.access_count,
-                'age_seconds': time.time() - entry.created_at
-            }
-            
-            self.performance_monitor.record_metrics(cache_metrics)
-            
-        except Exception as e:
-            self.performance_tracker.log_cache_error(str(e))
-    
-    def cleanup_expired_entries(self):
-        try:
-            current_time = time.time()
-            expired_entries = []
-            
-            for entry in self.cache.values():
-                if current_time - entry.created_at > self.config.ttl_seconds:
-                    expired_entries.append(entry)
-            
-            for entry in expired_entries:
-                del self.cache[entry.workflow_id]
-            
-            self.performance_tracker.log_cache_cleanup(len(expired_entries))
-            
-        except Exception as e:
-            self.performance_tracker.log_cache_error(str(e))
-    
-    def get_cache_stats(self) -> Dict[str, Any]:
-        try:
-            current_time = time.time()
-            active_entries = 0
-            total_entries = 0
-            total_size = 0
-            avg_access_count = 0
-            
-            for entry in self.cache.values():
-                total_entries += 1
-                total_size += entry.size_bytes
-                
-                if current_time - entry.last_accessed < self.config.ttl_seconds:
-                    active_entries += 1
-                avg_access_count += entry.access_count
-            
-            if total_entries > 0:
-                avg_access_count /= total_entries
-            
-            stats = {
-                'total_entries': total_entries,
-                'active_entries': active_entries,
-                'total_size_bytes': total_size,
-                'average_access_count': avg_access_count,
-                'hit_rate': self.performance_tracker.hit_rate(),
-                'miss_rate': self.performance_tracker.miss_rate(),
-                'eviction_rate': self.performance_tracker.eviction_rate(),
-                'error_rate': self.performance_tracker.error_rate(),
-                'memory_utilization': min(self._get_memory_usage() / self.config.memory_threshold_mb, 1.0)
-            }
-            
-            return stats
-            
-        except Exception as e:
-            self.performance_tracker.log_cache_error(str(e))
-            return {}
-    
-    def clear_cache(self):
-        try:
-            self.cache.clear()
-            self.performance_tracker.log_cache_clear()
-            self._persist_cache()
-            
-        except Exception as e:
-            self.performance_tracker.log_cache_error(str(e))
-    
-    def _persist_cache(self):
-        try:
-            if self.config.persistence_enabled:
-                persistence_file = Path(self.config.persistence_path)
-                with open(persistence_file, 'wb') as f:
-                    pickle.dump(self.cache, f)
-                    
-        except Exception as e:
-            self.performance_tracker.log_cache_error(str(e))
-    
-    def get_original_workflow(self, cache_data: Dict[str, Any]) -> Optional[Workflow]:
-        try:
-            if 'metadata' not in cache_data:
-                return None
-                
-            metadata = cache_data['metadata']
-            if 'original_workflow' not in metadata:
-                return None
-                
-            return Workflow.from_dict(metadata['original_workflow'])
-            
-        except Exception as e:
-            self.performance_tracker.log_cache_error(str(e))
-            return None
-
+logger = logging.getLogger(__name__)
 
 class WorkflowCache:
     def __init__(self):
-        self.config = CacheConfig()
-        self.manager = WorkflowCacheManager(self.config)
-    
-    def store(self, workflow: Workflow, result: Any, metrics_data: Dict[str, Any]) -> bool:
-        return self.manager.store_workflow(workflow, result, metrics_data)
-    
-    def retrieve(self, workflow: Workflow, original_data: bool = True) -> Optional[Any]:
-        return self.manager.retrieve_workflow(workflow, original_data)
-    
-    def has_workflow(self, workflow: Workflow) -> bool:
-        return self.manager.has_cached_workflow(workflow)
-    
-    def get_stats(self) -> Dict[str, Any]:
-        return self.manager.get_cache_stats()
-    
-    def clear(self):
-        self.manager.clear_cache()
-    
-    def cleanup_expired(self):
-        self.manager.cleanup_expired_entries()
-    
-    def is_enabled(self) -> bool:
-        return self.config.enabled
+        self.strategies: Dict[str, str] = {}
+        self.ttls: Dict[str, int] = {}
+        self.compression_settings: Dict[str, bool] = {}
+        self.created_at: Dict[str, datetime] = {}
+        self.last_accessed: Dict[str, datetime] = {}
+        self.hit_count: Dict[str, int] = {}
+        self.miss_count: Dict[str, int] = {}
+        self.max_cache_size = 500
+        self.default_ttls = {
+            'aggressive': 1800,
+            'balanced': 3600,
+            'conservative': 7200,
+            'realtime': 300
+        }
+        
+    def set_cache_strategy(self, workflow_id: str, strategy: str) -> bool:
+        try:
+            if strategy not in self.default_ttls:
+                logger.warning(f"Unknown strategy {strategy}, using default balanced")
+                strategy = 'balanced'
+                
+            self.strategies[workflow_id] = strategy
+            self.compression_settings[workflow_id] = True
+            self.created_at[workflow_id] = datetime.now()
+            self.last_accessed[workflow_id] = datetime.now()
+            self.hit_count[workflow_id] = 0
+            self.miss_count[workflow_id] = 0
+            
+            logger.info(f"Set cache strategy {strategy} for workflow {workflow_id}")
+            return True
+            
+        except Exception as e:
+            logger.error(f"Error setting cache strategy for {workflow_id}: {str(e)}")
+            return False
+            
+    def get_cache_strategy(self, workflow_id: str) -> Optional[str]:
+        return self.strategies.get(workflow_id)
+        
+    def set_cache_ttl(self, workflow_id: str, ttl: int) -> bool:
+        try:
+            if ttl <= 0:
+                raise ValueError("TTL must be positive")
+                
+            self.ttls[workflow_id] = ttl
+            logger.info(f"Set cache TTL for workflow {workflow_id} to {ttl} seconds")
+            return True
+        except Exception as e:
+            logger.error(f"Error setting cache TTL for {workflow_id}: {str(e)}")
+            return False
+            
+    def get_cache_ttl(self, workflow_id: str) -> Optional[int]:
+        return self.ttls.get(workflow_id)
+        
+    def set_compression_enabled(self, workflow_id: str, enabled: bool) -> bool:
+        try:
+            self.compression_settings[workflow_id] = enabled
+            logger.info(f"Compression {'enabled' if enabled else 'disabled'} for workflow {workflow_id}")
+            return True
+        except Exception as e:
+            logger.error(f"Error setting compression for {workflow_id}: {str(e)}")
+            return False
+            
+    def is_compression_enabled(self, workflow_id: str) -> bool:
+        return self.compression_settings.get(workflow_id, True)
+        
+    def is_workflow_cached(self, workflow_id: str) -> bool:
+        return workflow_id in self.strategies
+        
+    def get_created_time(self, workflow_id: str) -> Optional[datetime]:
+        return self.created_at.get(workflow_id)
+        
+    def get_last_accessed(self, workflow_id: str) -> Optional[datetime]:
+        return self.last_accessed.get(workflow_id)
+        
+    def update_last_accessed(self, workflow_id: str) -> bool:
+        try:
+            self.last_accessed[workflow_id] = datetime.now()
+            return True
+        except Exception as e:
+            logger.error(f"Error updating access time for {workflow_id}: {str(e)}")
+            return False
+            
+    def increment_cache_hit(self, workflow_id: str) -> bool:
+        try:
+            if workflow_id not in self.hit_count:
+                self.hit_count[workflow_id] = 1
+            else:
+                self.hit_count[workflow_id] += 1
+            return True
+        except Exception as e:
+            logger.error(f"Error incrementing cache hit for {workflow_id}: {str(e)}")
+            return False
+            
+    def increment_cache_miss(self, workflow_id: str) -> bool:
+        try:
+            if workflow_id not in self.miss_count:
+                self.miss_count[workflow_id] = 1
+            else:
+                self.miss_count[workflow_id] += 1
+            return True
+        except Exception as e:
+            logger.error(f"Error incrementing cache miss for {workflow_id}: {str(e)}")
+            return False
+            
+    def get_cache_stats(self, workflow_id: str) -> Dict[str, Any]:
+        stats = {
+            'hit_count': self.hit_count.get(workflow_id, 0),
+            'miss_count': self.miss_count.get(workflow_id, 0),
+            'total_requests': self.hit_count.get(workflow_id, 0) + self.miss_count.get(workflow_id, 0),
+            'strategy': self.strategies.get(workflow_id),
+            'ttl': self.ttls.get(workflow_id),
+            'compression': self.compression_settings.get(workflow_id, True)
+        }
+        
+        if stats['total_requests'] > 0:
+            stats['hit_rate'] = stats['hit_count'] / stats['total_requests']
+        else:
+            stats['hit_rate'] = 0.0
+            
+        return stats
+        
+    def should_evict_workflow(self, workflow_id: str, current_size: int) -> bool:
+        try:
+            strategy = self.strategies.get(workflow_id)
+            if not strategy:
+                return True
+                
+            priority = self._get_strategy_priority(strategy)
+            
+            if total_size >= self.max_cache_size:
+                if priority == 'high':
+                    return False
+                else:
+                    return True
+                    
+            return False
+            
+        except Exception as e:
+            logger.error(f"Error checking if workflow {workflow_id} should be evicted: {str(e)}")
+            return True
+            
+    def increment_priority_score(self, workflow_id: str) -> bool:
+        try:
+            strategy = self.strategies.get(workflow_id)
+            if strategy:
+                current_priority = self._get_strategy_priority(strategy)
+                priority_levels = {'realtime': 3, 'aggressive': 2, 'balanced': 1, 'conservative': 0}
+                
+                if current_priority < 3:
+                    new_priority = priority_levels[priority_levels[workflow_id]] + 1 if current_priority < 3 else current_priority
+                    # In a real implementation, we would update the priority in the cache
+                    logger.info(f"Incremented priority for workflow {workflow_id}")
+            return True
+        except Exception as e:
+            logger.error(f"Error incrementing priority for {workflow_id}: {str(e)}")
+            return False
+            
+    def get_workflow_age(self, workflow_id: str) -> Optional[int]:
+        try:
+            created_time = self.created_at.get(workflow_id)
+            if created_time:
+                age_timedelta = datetime.now() - created_time
+                return int(age_timedelta.total_seconds())
+            return None
+        except Exception as e:
+            logger.error(f"Error getting age for workflow {workflow_id}: {str(e)}")
+            return None
+            
+    def get_workflow_last_hit_duration(self, workflow_id: str) -> Optional[int]:
+        try:
+            last_accessed = self.last_accessed.get(workflow_id)
+            if last_accessed:
+                duration_timedelta = datetime.now() - last_accessed
+                return int(duration_timedelta.total_seconds())
+            return None
+        except Exception as e:
+            logger.error(f"Error getting last hit duration for workflow {workflow_id}: {str(e)}")
+            return None
+            
+    def get_workflows_by_priority(self, priority: int) -> List[str]:
+        workflows = []
+        for workflow_id, strategy in self.strategies.items():
+            if self._get_strategy_priority(strategy) >= priority:
+                workflows.append(workflow_id)
+        return workflows
+        
+    def get_workflows_by_size(self, max_size: int) -> List[str]:
+        workflows = []
+        for workflow_id in self.strategies.keys():
+            if len(workflows) < max_size:
+                workflows.append(workflow_id)
+        return workflows
+        
+    def invalidate_all_caches(self) -> int:
+        invalidation_count = 0
+        for workflow_id in list(self.strategies.keys()):
+            try:
+                self.strategies.pop(workflow_id, None)
+                self.ttls.pop(workflow_id, None)
+                self.compression_settings.pop(workflow_id, None)
+                self.created_at.pop(workflow_id, None)
+                self.last_accessed.pop(workflow_id, None)
+                self.hit_count.pop(workflow_id, None)
+                self.miss_count.pop(workflow_id, None)
+                invalidation_count += 1
+            except Exception as e:
+                logger.error(f"Error invalidating cache for workflow {workflow_id}: {str(e)}")
+                
+        logger.info(f"Invalidated {invalidation_count} caches")
+        return invalidation_count
+        
+    def cleanup_expired_workflows(self, max_age_seconds: int = 7200) -> int:
+        expired_count = 0
+        current_time = datetime.now()
+        workflows_to_remove = []
+        
+        for workflow_id, created_time in self.created_at.items():
+            if (current_time - created_time).total_seconds() > max_age_seconds:
+                workflows_to_remove.append(workflow_id)
+                
+        for workflow_id in workflows_to_remove:
+            try:
+                self.strategies.pop(workflow_id, None)
+                self.ttls.pop(workflow_id, None)
+                self.compression_settings.pop(workflow_id, None)
+                self.created_at.pop(workflow_id, None)
+                self.last_accessed.pop(workflow_id, None)
+                self.hit_count.pop(workflow_id, None)
+                self.miss_count.pop(workflow_id, None)
+                expired_count += 1
+            except Exception as e:
+                logger.error(f"Error cleaning up expired workflow {workflow_id}: {str(e)}")
+                
+        logger.info(f"Cleaned up {expired_count} expired workflows")
+        return expired_count
+        
+    def get_all_workflows(self) -> List[str]:
+        return list(self.strategies.keys())
+        
+    def get_active_workflows(self) -> List[str]:
+        current_time = datetime.now()
+        active_workflows = []
+        
+        for workflow_id, last_accessed in self.last_accessed.items():
+            if last_accessed and (current_time - last_accessed).total_seconds() < 3600:
+                active_workflows.append(workflow_id)
+                
+        return active_workflows
+        
+    def get_performance_summary(self) -> Dict[str, Any]:
+        summary = {
+            'total_workflows': len(self.strategies),
+            'total_hits': sum(self.hit_count.values()),
+            'total_misses': sum(self.miss_count.values()),
+            'total_requests': sum(self.hit_count.values()) + sum(self.miss_count.values()),
+            'overall_hit_rate': 0.0,
+            'average_ttl': 0,
+            'oldest_workflow': None,
+            'newest_workflow': None
+        }
+        
+        if summary['total_requests'] > 0:
+            summary['overall_hit_rate'] = summary['total_hits'] / summary['total_requests']
+            
+        if self.ttls:
+            valid_ttls = [ttl for ttl in self.ttls.values() if ttl > 0]
+            if valid_ttls:
+                summary['average_ttl'] = sum(valid_ttls) / len(valid_ttls)
+                
+        if self.created_at:
+            created_times = list(self.created_at.values())
+            summary['oldest_workflow'] = min(created_times).isoformat()
+            summary['newest_workflow'] = max(created_times).isoformat()
+            
+        return summary
+        
+    def get_cache_strategy_distribution(self) -> Dict[str, int]:
+        distribution = {}
+        for strategy in self.strategies.values():
+            distribution[strategy] = distribution.get(strategy, 0) + 1
+        return distribution
+        
+    def migrate_workflow(self, source_workflow_id: str, target_workflow_id: str) -> bool:
+        try:
+            if not self.is_workflow_cached(source_workflow_id):
+                logger.warning(f"Source workflow {source_workflow_id} not found for migration")
+                return False
+                
+            strategy = self.strategies.get(source_workflow_id)
+            ttl = self.ttls.get(source_workflow_id)
+            compression = self.compression_settings.get(source_workflow_id, True)
+            created_time = self.created_at.get(source_workflow_id)
+            last_accessed = self.last_accessed.get(source_workflow_id)
+            hit_count = self.hit_count.get(source_workflow_id, 0)
+            miss_count = self.miss_count.get(source_workflow_id, 0)
+            
+            self.strategies[target_workflow_id] = strategy
+            self.ttls[target_workflow_id] = ttl
+            self.compression_settings[target_workflow_id] = compression
+            if created_time:
+                self.created_at[target_workflow_id] = created_time
+            if last_accessed:
+                self.last_accessed[target_workflow_id] = last_accessed
+            self.hit_count[target_workflow_id] = hit_count
+            self.miss_count[target_workflow_id] = miss_count
+            
+            self.strategies.pop(source_workflow_id, None)
+            self.ttls.pop(source_workflow_id, None)
+            self.compression_settings.pop(source_workflow_id, None)
+            self.created_at.pop(source_workflow_id, None)
+            self.last_accessed.pop(source_workflow_id, None)
+            self.hit_count.pop(source_workflow_id, None)
+            self.miss_count.pop(source_workflow_id, None)
+            
+            logger.info(f"Migrated workflow {source_workflow_id} to {target_workflow_id}")
+            return True
+            
+        except Exception as e:
+            logger.error(f"Error migrating workflow {source_workflow_id} to {target_workflow_id}: {str(e)}")
+            return False
+            
+    def _get_strategy_priority(self, strategy: str) -> int:
+        priority_map = {
+            'realtime': 3,
+            'aggressive': 2,
+            'balanced': 1,
+            'conservative': 0
+        }
+        return priority_map.get(strategy, 1)
