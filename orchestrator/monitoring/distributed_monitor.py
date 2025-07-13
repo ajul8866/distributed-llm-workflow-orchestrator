@@ -1,355 +1,338 @@
 import asyncio
-import logging
-from typing import Dict, List, Optional, Any, Tuple
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta
 import json
+import logging
+import time
+from datetime import datetime
+from typing import Dict, List, Any, Optional
+from dataclasses import dataclass, asdict
 from pathlib import Path
 import threading
-from concurrent.futures import ThreadPoolExecutor
-import queue
-import time
 
-from orchestrator.core.workflow import Workflow
-from orchestrator.core.workflow_status import WorkflowStatus
-from orchestrator.monitoring.workflow_metrics import WorkflowMetrics
-from orchestrator.monitoring.workflow_metrics_collector import MetricsCollector
-from orchestrator.core.distributed_orchestrator import DistributedOrchestrator
-from orchestrator.config.settings import get_settings
-
-logger = logging.getLogger(__name__)
 
 @dataclass
-class DistributedNodeMetrics:
-    node_id: str
-    cpu_usage: float
-    memory_usage: float
-    gpu_usage: Optional[float] = None
-    network_in: float = 0.0
-    network_out: float = 0.0
-    task_count: int = 0
-    error_count: int = 0
-    last_update: datetime = field(default_factory=datetime.utcnow)
+class WorkflowMetrics:
+    """Metrics for a single workflow execution."""
+    workflow_id: str
+    start_time: float
+    end_time: Optional[float] = None
+    status: str = 'running'
+    final_status: Optional[str] = None
+    execution_time: Optional[float] = None
+    error_message: Optional[str] = None
+    provider_usage: Dict[str, int] = None
+    resource_usage: Dict[str, float] = None
+    cost: float = 0.0
+    timestamp: float = None
     
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            'node_id': self.node_id,
-            'cpu_usage': self.cpu_usage,
-            'memory_usage': self.memory_usage,
-            'gpu_usage': self.gpu_usage,
-            'network_in': self.network_in,
-            'network_out': self.network_out,
-            'task_count': self.task_count,
-            'error_count': self.error_count,
-            'last_update': self.last_update.isoformat()
-        }
+    def __post_init__(self):
+        if self.timestamp is None:
+            self.timestamp = time.time()
+        if self.provider_usage is None:
+            self.provider_usage = {}
+        if self.resource_usage is None:
+            self.resource_usage = {}
 
-@dataclass
-class ClusterMetrics:
-    total_nodes: int
-    active_nodes: int
-    pending_workflows: int
-    active_workflows: int
-    total_tasks: int
-    completed_tasks: int
-    failed_tasks: int
-    avg_task_duration: float
-    cluster_health_score: float
-    last_update: datetime = field(default_factory=datetime.utcnow)
-    
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            'total_nodes': self.total_nodes,
-            'active_nodes': self.active_nodes,
-            'pending_workflows': self.pending_workflows,
-            'active_workflows': self.active_workflows,
-            'total_tasks': self.total_tasks,
-            'completed_tasks': self.completed_tasks,
-            'failed_tasks': self.failed_tasks,
-            'avg_task_duration': self.avg_task_duration,
-            'cluster_health_score': self.cluster_health_score,
-            'last_update': self.last_update.isoformat()
-        }
 
 class DistributedMonitor:
-    def __init__(self, orchestrator: DistributedOrchestrator):
-        self.orchestrator = orchestrator
-        self.metrics_collector = MetricsCollector()
-        self.distributed_nodes: Dict[str, DistributedNodeMetrics] = {}
-        self.cluster_metrics: Dict[str, ClusterMetrics] = {}
-        self.monitoring_interval = get_settings().MONITORING_INTERVAL
-        self._running = False
-        self._monitor_thread: Optional[threading.Thread] = None
-        self._data_queue = queue.Queue(maxsize=10000)
-        self._lock = threading.Lock()
-        
-        self.monitoring_history_file = Path("monitoring_history.json")
-        self.cluster_snapshot_file = Path("cluster_snapshots")
-        self.cluster_snapshot_file.mkdir(exist_ok=True)
+    """Monitors workflow execution across distributed environments."""
     
-    async def start_monitoring(self):
-        if self._running:
-            return
+    def __init__(self, 
+                 data_dir: str = "./monitoring_data",
+                 enable_file_logging: bool = True,
+                 retention_days: int = 7):
+        self.workflows: Dict[str, WorkflowMetrics] = {}
+        self.active_workflows: Dict[str, Dict[str, Any]] = {}
+        
+        self.data_dir = Path(data_dir)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        
+        self.enable_file_logging = enable_file_logging
+        self.retention_days = retention_days
+        
+        self.metrics_history: List[Dict[str, Any]] = []
+        self.performance_alerts: List[Dict[str, Any]] = []
+        
+        self._monitoring_thread = None
+        self._stop_monitoring = threading.Event()
+        
+        self._setup_logging()
+        
+        self.start_monitoring()
+    
+    def _setup_logging(self):
+        """Setup logging for the distributed monitor."""
+        log_format = '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+        
+        if self.enable_file_logging:
+            log_file = self.data_dir / 'distributed_monitor.log'
+            file_handler = logging.FileHandler(log_file)
+            file_handler.setLevel(logging.INFO)
             
-        self._running = True
-        self._monitor_thread = threading.Thread(
-            target=self._monitoring_worker,
-            name="DistributedMonitor",
-            daemon=True
-        )
-        self._monitor_thread.start()
-        logger.info("Distributed monitoring started")
+            formatter = logging.Formatter(log_format)
+            file_handler.setFormatter(formatter)
+            
+            monitor_logger = logging.getLogger('DistributedMonitor')
+            monitor_logger.setLevel(logging.INFO)
+            monitor_logger.addHandler(file_handler)
+            
+            self.logger = monitor_logger
+        else:
+            self.logger = logging.getLogger('DistributedMonitor')
+    
+    def start_monitoring(self):
+        """Start the monitoring thread."""
+        if self._monitoring_thread is None or not self._monitoring_thread.is_alive():
+            self._stop_monitoring.clear()
+            self._monitoring_thread = threading.Thread(target=self._monitoring_loop, daemon=True)
+            self._monitoring_thread.start()
+            self.logger.info("Started distributed workflow monitoring")
     
     def stop_monitoring(self):
-        if not self._running:
-            return
-            
-        self._running = False
-        if self._monitor_thread:
-            self._monitor_thread.join()
-        logger.info("Distributed monitoring stopped")
+        """Stop the monitoring thread."""
+        self._stop_monitoring.set()
+        if self._monitoring_thread:
+            self._monitoring_thread.join()
+        self.logger.info("Stopped distributed workflow monitoring")
     
-    def _monitoring_worker(self):
-        while self._running:
+    def _monitoring_loop(self):
+        """Main monitoring loop that runs in a separate thread."""
+        while not self._stop_monitoring.is_set():
             try:
-                start_time = time.time()
-                self._collect_node_metrics()
-                self._gather_cluster_metrics()
-                self._update_cluster_health()
-                self._persist_metrics()
+                self._cleanup_old_data()
+                self._generate_performance_reports()
+                self._export_metrics()
                 
-                elapsed = time.time() - start_time
-                sleep_time = max(0, self.monitoring_interval - elapsed)
-                time.sleep(sleep_time)
-                
+                time.sleep(60)  # Check every minute
             except Exception as e:
-                logger.error(f"Error in monitoring worker: {e}")
-                time.sleep(self.monitoring_interval)
+                self.logger.error(f"Error in monitoring loop: {str(e)}")
     
-    def _collect_node_metrics(self):
-        try:
-            nodes = self.orchestrator.get_all_nodes()
-            for node_id in nodes:
-                node_metrics = self._collect_node_metrics_single(node_id)
-                
-                with self._lock:
-                    self.distributed_nodes[node_id] = node_metrics
-        except Exception as e:
-            logger.error(f"Failed to collect node metrics: {e}")
-    
-    def _collect_node_metrics_single(self, node_id: str) -> DistributedNodeMetrics:
-        try:
-            node_info = self.orchestrator.get_node_info(node_id)
-            current_metrics = node_info.get('current_metrics', {})
-            
-            data = DistributedNodeMetrics(
-                node_id=node_id,
-                cpu_usage=current_metrics.get('cpu_usage', 0.0),
-                memory_usage=current_metrics.get('memory_usage', 0.0),
-                gpu_usage=current_metrics.get('gpu_usage'),
-                network_in=current_metrics.get('network_in', 0.0),
-                network_out=current_metrics.get('network_out', 0.0),
-                task_count=current_metrics.get('task_count', 0),
-                error_count=current_metrics.get('error_count', 0)
-            )
-            
-            return data
-            
-        except Exception as e:
-            logger.error(f"Failed to collect metrics for node {node_id}: {e}")
-            return DistributedNodeMetrics(
-                node_id=node_id,
-                cpu_usage=0.0,
-                memory_usage=0.0,
-                task_count=0,
-                error_count=0
-            )
-    
-    def _gather_cluster_metrics(self):
-        try:
-            with self._lock:
-                total_nodes = len(self.distributed_nodes)
-                active_nodes = sum(1 for node in self.distributed_nodes.values() 
-                                 if node.cpu_usage > 0 or node.memory_usage > 0)
-                
-                pending_workflows = len([
-                    wf for wf in self.orchestrator.active_workflows 
-                    if wf.status == WorkflowStatus.PENDING
-                ])
-                
-                active_workflows = len(self.orchestrator.active_workflows)
-                
-                total_tasks = sum(node.task_count for node in self.distributed_nodes.values())
-                completed_tasks = sum(node.task_count - node.error_count 
-                                    for node in self.distributed_nodes.values())
-                failed_tasks = sum(node.error_count for node in self.distributed_nodes.values())
-                
-                avg_duration = self.metrics_collector.get_average_task_duration()
-                
-                if total_nodes > 0:
-                    cluster_health_score = (
-                        (active_nodes / total_nodes) * 0.4 +
-                        (completed_tasks / max(total_tasks, 1)) * 0.3 +
-                        (1 - avg(task.error_count/task.task_count for task in [node] if node.task_count > 0)) * 0.3
-                    )
-                else:
-                    cluster_health_score = 0.0
-                
-                cluster_metrics = ClusterMetrics(
-                    total_nodes=total_nodes,
-                    active_nodes=active_nodes,
-                    pending_workflows=pending_workflows,
-                    active_workflows=active_workflows,
-                    total_tasks=total_tasks,
-                    completed_tasks=completed_tasks,
-                    failed_tasks=failed_tasks,
-                    avg_task_duration=avg_duration,
-                    cluster_health_score=cluster_health_score
-                )
-                
-                self.cluster_metrics[str(datetime.utcnow())] = cluster_metrics
-                
-        except Exception as e:
-            logger.error(f"Failed to gather cluster metrics: {e}")
-    
-    def _update_cluster_health(self):
-        try:
-            if not self.cluster_metrics:
-                return
-            
-            latest_metrics = list(self.cluster_metrics.values())[-1]
-            
-            health_thresholds = {
-                'high': 0.8,
-                'medium': 0.6,
-                'low': 0.4
-            }
-            
-            for threshold_name, threshold_value in reversed(sorted(health_thresholds.items())):
-                if latest_metrics.cluster_health_score >= threshold_value:
-                    logger.info(f"Cluster health: {threshold_name.upper()} - Score: {latest_metrics.cluster_health_score:.2f}")
-                    break
-                    
-        except Exception as e:
-            logger.error(f"Failed to update cluster health: {e}")
-    
-    def get_cluster_overview(self) -> Dict[str, Any]:
-        with self._lock:
-            overview = {
-                'cluster_metrics': {
-                    k: v.to_dict() for k, v in self.cluster_metrics.items()
-                },
-                'active_nodes': len([n for n in self.distributed_nodes.values() if n.task_count > 0]),
-                'total_processes': len(self.distributed_nodes),
-                'critical_alerts': self._generate_critical_alerts()
-            }
-            return overview
-    
-    def get_node_status(self, node_id: str) -> Optional[Dict[str, Any]]:
-        with self._lock:
-            if node_id in self.distributed_nodes:
-                return self.distributed_nodes[node_id].to_dict()
-            return None
-    
-    def _generate_critical_alerts(self) -> List[Dict[str, Any]]:
-        alerts = []
+    def register_workflow(self, workflow_id: str, start_time: float):
+        """Register a new workflow for monitoring."""
+        metrics = WorkflowMetrics(
+            workflow_id=workflow_id,
+            start_time=start_time
+        )
         
-        for node in self.distributed_nodes.values():
-            if node.cpu_usage > 0.9:
-                alerts.append({
-                    'type': 'high_cpu',
-                    'node_id': node.node_id,
-                    'message': f'High CPU usage on node {node.node_id}: {node.cpu_usage:.1%}',
-                    'severity': 'critical'
-                })
-            
-            if node.memory_usage > 0.9:
-                alerts.append({
-                    'type': 'high_memory',
-                    'node_id': node.node_id,
-                    'message': f'High memory usage on node {node.node_id}: {node.memory_usage:.1%}',
-                    'severity': 'critical'
-                })
-            
-            if node.error_count > node.task_count * 0.2:
-                alerts.append({
-                    'type': 'high_error_rate',
-                    'node_id': node.node_id,
-                    'message': f'High error rate on node {node.node_id}: {node.error_count}/{node.task_count}',
-                    'severity': 'critical'
-                })
+        self.workflows[workflow_id] = metrics
+        self.active_workflows[workflow_id] = {
+            'start_time': start_time,
+            'status': 'running'
+        }
         
-        return alerts
+        self.logger.info(f"Registered workflow {workflow_id} for monitoring")
     
-    def _persist_metrics(self):
-        try:
-            current_time = datetime.utcnow().isoformat()
-            snapshot = {
-                'timestamp': current_time,
-                'nodes': [
-                    node.to_dict() for node in self.distributed_nodes.values()
-                ],
-                'cluster': self.cluster_metrics.get(current_time, ClusterMetrics(
-                    total_nodes=0,
-                    active_nodes=0,
-                    pending_workflows=0,
-                    active_workflows=0,
-                    total_tasks=0,
-                    completed_tasks=0,
-                    failed_tasks=0,
-                    avg_task_duration=0.0,
-                    cluster_health_score=0.0
-                )).to_dict()
+    def complete_workflow(self, workflow_id: str, status: str):
+        """Mark a workflow as completed."""
+        if workflow_id not in self.workflows:
+            return
+        
+        metrics = self.workflows[workflow_id]
+        metrics.end_time = time.time()
+        metrics.status = 'completed'
+        metrics.final_status = status
+        
+        if status == 'failed':
+            metrics.error_message = self.active_workflows[workflow_id].get('error')
+            del self.active_workflows[workflow_id]
+        else:
+            metrics.execution_time = metrics.end_time - metrics.start_time
+            
+            self.active_workflows.pop(workflow_id, None)
+            self._analyze_performance(metrics)
+        
+        self.logger.info(f"Completed workflow {workflow_id} with status: {status}")
+    
+    def update_workflow_resources(self, workflow_id: str, resource_usage: Dict[str, float]):
+        """Update resource usage metrics for a workflow."""
+        if workflow_id in self.workflows:
+            self.workflows[workflow_id].resource_usage = resource_usage.copy()
+    
+    def update_workflow_providers(self, workflow_id: str, provider_usage: Dict[str, int]):
+        """Update provider usage metrics for a workflow."""
+        if workflow_id in self.workflows:
+            self.workflows[workflow_id].provider_usage = provider_usage.copy()
+    
+    def update_workflow_cost(self, workflow_id: str, cost: float):
+        """Update cost metrics for a workflow."""
+        if workflow_id in self.workflows:
+            self.workflows[workflow_id].cost = cost
+    
+    def add_performance_alert(self, alert_type: str, workflow_id: str, 
+                             details: Dict[str, Any]):
+        """Add a performance alert for monitoring."""
+        alert = {
+            'id': f"alert_{int(time.time() * 1000)}",
+            'type': alert_type,
+            'workflow_id': workflow_id,
+            'timestamp': time.time(),
+            'details': details
+        }
+        
+        self.performance_alerts.append(alert)
+        self.logger.warning(f"Performance alert added: {alert_type} for {workflow_id}")
+    
+    def get_active_workflows(self) -> List[Dict[str, Any]]:
+        """Get list of currently active workflows."""
+        return [
+            {
+                'workflow_id': wf_id,
+                **data
             }
-            
-            with open(self.monitoring_history_file, 'a') as f:
-                json.dump(snapshot, f)
-                f.write('\n')
-                
-        except Exception as e:
-            logger.error(f"Failed to persist metrics: {e}")
+            for wf_id, data in self.active_workflows.items()
+        ]
     
-    async def generate_performance_report(self) -> Dict[str, Any]:
-        try:
-            with self._lock:
-                nodes_data = [node.to_dict() for node in self.distributed_nodes.values()]
-                cluster_data = [metrics.to_dict() for metrics in self.cluster_metrics.values()]
-            
-            report = {
-                'generation_time': datetime.utcnow().isoformat(),
-                'node_metrics': {
-                    'count': len(nodes_data),
-                    'data': nodes_data
-                },
-                'cluster_metrics': {
-                    'count': len(cluster_data),
-                    'data': cluster_data
+    def get_workflow_metrics(self, workflow_id: str) -> Optional[Dict[str, Any]]:
+        """Get metrics for a specific workflow."""
+        if workflow_id in self.workflows:
+            metrics = self.workflows[workflow_id]
+            return asdict(metrics)
+        return None
+    
+    def get_all_metrics(self) -> List[Dict[str, Any]]:
+        """Get all workflow metrics."""
+        return [
+            asdict(metrics)
+            for metrics in self.workflows.values()
+        ]
+    
+    def get_performance_alerts(self) -> List[Dict[str, Any]]:
+        """Get all performance alerts."""
+        return self.performance_alerts.copy()
+    
+    def _analyze_performance(self, metrics: WorkflowMetrics):
+        """Analyze workflow performance and generate alerts if needed."""
+        if not metrics.execution_time:
+            return
+        
+        avg_execution_time = self._calculate_average_execution_time()
+        
+        if metrics.execution_time > avg_execution_time * 2:
+            self.add_performance_alert(
+                'SLOW_WORKFLOW',
+                metrics.workflow_id,
+                {
+                    'execution_time': metrics.execution_time,
+                    'average_time': avg_execution_time,
+                    'provider_usage': metrics.provider_usage
                 }
-            }
-            
-            return report
-            
-        except Exception as e:
-            logger.error(f"Failed to generate performance report: {e}")
-            return {'error': str(e)}
+            )
+        
+        if metrics.cost > self._get_average_cost() * 3:
+            self.add_performance_alert(
+                'HIGH_COST',
+                metrics.workflow_id,
+                {
+                    'total_cost': metrics.cost,
+                    'average_cost': self._get_average_cost(),
+                    'provider_usage': metrics.provider_usage
+                }
+            )
     
-    def get_history_data(self, hours: int = 24) -> List[Dict[str, Any]]:
+    def _calculate_average_execution_time(self) -> float:
+        """Calculate the average execution time across all completed workflows."""
+        completed_workflows = [
+            m for m in self.workflows.values()
+            if m.status == 'completed' and m.execution_time
+        ]
+        
+        if not completed_workflows:
+            return 1.0
+        
+        total_time = sum(m.execution_time for m in completed_workflows)
+        return total_time / len(completed_workflows)
+    
+    def _get_average_cost(self) -> float:
+        """Calculate the average cost across all completed workflows."""
+        completed_workflows = [
+            m for m in self.workflows.values()
+            if m.status == 'completed' and m.cost > 0
+        ]
+        
+        if not completed_workflows:
+            return 0.0
+        
+        total_cost = sum(m.cost for m in completed_workflows)
+        return total_cost / len(completed_workflows)
+    
+    def _generate_performance_reports(self):
+        """Generate performance reports based on collected metrics."""
+        completed_workflows = [
+            m for m in self.workflows.values()
+            if m.status == 'completed'
+        ]
+        
+        if len(completed_workflows) < 5:
+            return
+        
+        avg_latency = sum(m.execution_time for m in completed_workflows) / len(completed_workflows)
+        
+        if avg_latency > 30:  # If average execution time > 30 seconds
+            self.add_performance_alert(
+                'HIGH_LATENCY',
+                'system_wide',
+                {
+                    'average_latency': avg_latency,
+                    'workflow_count': len(completed_workflows),
+                    'recommendation': 'Consider upgrading resources or optimizing workflows'
+                }
+            )
+    
+    def _export_metrics(self):
+        """Export metrics to files for external analysis."""
         try:
-            history_data = []
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             
-            if self.monitoring_history_file.exists():
-                with open(self.monitoring_history_file, 'r') as f:
-                    for line in f:
-                        try:
-                            data = json.loads(line.strip())
-                            timestamp = datetime.fromisoformat(data['timestamp'])
-                            if datetime.utcnow() - timestamp <= timedelta(hours=hours):
-                                history_data.append(data)
-                        except:
-                            continue
+            metrics_file = self.data_dir / f'metrics_export_{timestamp}.json'
+            with open(metrics_file, 'w') as f:
+                json.dump(self.get_all_metrics(), f, indent=2, default=str)
             
-            return history_data
+            alerts_file = self.data_dir / f'alerts_export_{timestamp}.json'
+            with open(alerts_file, 'w') as f:
+                json.dump(self.get_performance_alerts(), f, indent=2, default=str)
+            
+            self.logger.info(f"Exported {len(self.workflows)} metrics and {len(self.performance_alerts)} alerts")
             
         except Exception as e:
-            logger.error(f"Failed to get history data: {e}")
-            return []
+            self.logger.error(f"Error exporting metrics: {str(e)}")
+    
+    def _cleanup_old_data(self):
+        """Clean up old metrics data to save storage."""
+        try:
+            current_time = time.time()
+            cutoff_time = current_time - (self.retention_days * 24 * 3600)
+            
+            workflow_ids_to_remove = [
+                wf_id for wf_id, metrics in self.workflows.items()
+                if metrics.timestamp < cutoff_time and metrics.final_status == 'completed'
+            ]
+            
+            for wf_id in workflow_ids_to_remove:
+                del self.workflows[wf_id]
+            
+            if workflow_ids_to_remove:
+                self.logger.info(f"Cleaned up {len(workflow_ids_to_remove)} old workflow entries")
+                
+        except Exception as e:
+            self.logger.error(f"Error cleaning up old data: {str(e)}")
+    
+    def get_monitor_metrics(self) -> Dict[str, Any]:
+        """Get comprehensive monitoring metrics."""
+        completed_workflows = [
+            m for m in self.workflows.values()
+            if m.status == 'completed'
+        ]
+        
+        total_workflows = len(self.workflows)
+        completed_count = len(completed_workflows)
+        failed_count = sum(1 for m in completed_workflows if m.final_status == 'failed')
+        
+        return {
+            'total_workflows_monitored': total_workflows,
+            'completed_workflows': completed_count,
+            'failed_workflows': failed_count,
+            'active_workflows': len(self.active_workflows),
+            'performance_alerts': len(self.performance_alerts),
+            'average_latency': self._calculate_average_execution_time(),
+            'total_cost': sum(m.cost for m in completed_workflows),
+            'monitoring_active': self._monitoring_thread and self._monitoring_thread.is_alive()
+        }

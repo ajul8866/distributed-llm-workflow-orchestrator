@@ -1,302 +1,296 @@
 import asyncio
 import logging
-from typing import Dict, List, Optional, Tuple, Any
-from dataclasses import dataclass
+from typing import Dict, List, Optional, Any, Tuple
+from concurrent.futures import ThreadPoolExecutor
 import time
 
-from .workflow import Workflow
-from .workflow_status import WorkflowStatus
-from .workflow_scheduler import WorkflowScheduler, SchedulingStrategy
-from .failover_manager import FailoverManager, FailoverLevel
-from .queue_manager import QueueManager
-from .resource_manager import ResourceManager
 from .workflow_executor import WorkflowExecutor
-from .performance_monitor import PerformanceMonitor
-from ..providers.llm_providers import LLMProvider
+from .workflow_scheduler import WorkflowScheduler
+from .resource_manager import ResourceManager
+from .failover_manager import FailoverManager
+from .performance_optimizer import PerformanceOptimizer
+from .workflow_metrics_collector import WorkflowMetricsCollector
+from ..providers import LLMProviderManager
 from ..providers.config import ProviderConfig
-from ..monitoring.workflow_metrics import WorkflowMetricsCollector
-from ..monitoring.performance_analyzer import PerformanceAnalyzer
+from ..monitoring.distributed_monitor import DistributedMonitor
 
 logger = logging.getLogger(__name__)
 
-@dataclass
-class DistributedOrchestratorConfig:
-    max_concurrent_workflows: int = 100
-    scheduling_strategy: str = "round_robin"
-    failover_level: str = "explicit_switch"
-    health_check_interval: int = 30
-    enable_performance_optimization: bool = True
-    auto_scale_enabled: bool = False
 
 class DistributedOrchestrator:
-    def __init__(self, config: DistributedOrchestratorConfig):
-        self.config = config
-        self.workflows: Dict[str, Workflow] = {}
-        self.active_executions: Dict[str, bool] = {}
-        self.start_time = time.time()
-        
-        self.performance_monitor = PerformanceMonitor()
-        self.performance_analyzer = PerformanceAnalyzer()
+    """Advanced distributed orchestrator with intelligent load balancing and failover capabilities."""
+    
+    def __init__(
+        self,
+        provider_configs: Dict[str, ProviderConfig],
+        num_workers: int = 4,
+        enable_monitoring: bool = True,
+        enable_caching: bool = True
+    ):
+        self.provider_configs = provider_configs
+        self.provider_manager = LLMProviderManager(provider_configs)
+        self.resource_manager = ResourceManager()
+        self.failover_manager = FailoverManager(self.provider_manager)
+        self.optimizer = PerformanceOptimizer()
         self.metrics_collector = WorkflowMetricsCollector()
         
-        self.queue_manager = QueueManager(max_size=config.max_concurrent_workflows)
-        self.resource_manager = ResourceManager()
-        self.workflow_executor = WorkflowExecutor()
-        
-        self.scheduler = WorkflowScheduler(self.performance_monitor)
-        self.failover_manager = FailoverManager(
-            scheduler=self.scheduler,
-            performance_monitor=self.performance_monitor,
-            failover_level=FailoverLevel(config.failover_level)
+        self.deployment_strategy = self._determine_deployment_strategy()
+        self.workflow_scheduler = WorkflowScheduler(
+            self.resource_manager,
+            self.deployment_strategy,
+            num_workers=num_workers
+        )
+        self.workflow_executor = WorkflowExecutor(
+            self.provider_manager,
+            self.failover_manager,
+            self.metrics_collector,
+            enable_caching=enable_caching
         )
         
-        self._initialization_complete = False
-        self._shutdown_event = asyncio.Event()
-        
-        logger.info("Distributed orchestrator initialized with config")
-    
-    async def initialize(self) -> None:
-        if self._initialization_complete:
-            return
-        
-        try:
-            await self._initialize_providers()
-            await self._initialize_components()
-            await self._start_health_monitoring()
-            
-            self._initialization_complete = True
-            logger.info("Distributed orchestrator fully initialized")
-            
-        except Exception as e:
-            logger.error(f"Failed to initialize distributed orchestrator: {e}")
-            raise
-    
-    async def _initialize_providers(self) -> None:
-        provider_configs = ProviderConfig.get_all_configs()
-        
-        for config in provider_configs:
-            provider = await LLMProvider.create(config)
-            self.scheduler.register_provider(provider)
-            logger.info(f"Initialized provider: {config.name}")
-    
-    async def _initialize_components(self) -> None:
-        await self.queue_manager.initialize()
-        await self.resource_manager.initialize()
-        await self.workflow_executor.initialize()
-        
-        self.scheduler.set_scheduling_strategy(SchedulingStrategy(self.config.scheduling_strategy))
-        
-        logger.info("All orchestrator components initialized")
-    
-    async def _start_health_monitoring(self) -> None:
-        tasks = []
-        for provider_name in self.scheduler.providers.keys():
-            tasks.append(self.failover_manager.monitor_provider_health(provider_name))
-        
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-    
-    async def submit_workflow(self, workflow: Workflow) -> str:
-        if not self._initialization_complete:
-            raise RuntimeError("Orchestrator not initialized")
-        
-        workflow_id = workflow.id
-        
-        try:
-            await workflow.validate()
-            self.workflows[workflow_id] = workflow
-            
-            self.active_executions[workflow_id] = True
-            
-            await self.metrics_collector.start_collecting(workflow_id)
-            
-            execution_id = await self.scheduler.schedule_workflow(workflow)
-            
-            self.performance_monitor.record_workflow_submission(workflow_id)
-            
-            logger.info(f"Submitted workflow {workflow_id} for execution")
-            
-        except Exception as e:
-            self.active_executions.pop(workflow_id, None)
-            logger.error(f"Failed to submit workflow {workflow_id}: {e}")
-            raise
-        
-        return execution_id
-    
-    async def execute_workflow(self, workflow: Workflow) -> WorkflowStatus:
-        if not self._initialization_complete:
-            raise RuntimeError("Orchestrator not initialized")
-        
-        execution_id = await self.submit_workflow(workflow)
-        
-        try:
-            status = await self.workflow_executor.execute_workflow(workflow, execution_id)
-        except Exception as e:
-            self.performance_monitor.record_workflow_failure(workflow.id)
-            raise
-        
-        self.metrics_collector.stop_collecting(workflow.id)
-        
-        return status
-    
-    async def cancel_workflow(self, workflow_id: str) -> bool:
-        if workflow_id not in self.workflows:
-            return False
-        
-        try:
-            workflow = self.workflows[workflow_id]
-            
-            if workflow_id in self.active_executions:
-                success = await self.workflow_executor.cancel_workflow(workflow)
-                
-                if success:
-                    self.workflows.pop(workflow_id)
-                    self.active_executions.pop(workflow_id)
-                    logger.info(f"Cancelled workflow {workflow_id}")
-                
-                return success
-            
-        except Exception as e:
-            logger.error(f"Failed to cancel workflow {workflow_id}: {e}")
-            return False
-        
-        return False
-    
-    async def get_workflow_status(self, workflow_id: str) -> Optional[WorkflowStatus]:
-        workflow = self.workflows.get(workflow_id)
-        if not workflow:
-            return None
-        
-        current_status = workflow.status
-        
-        if workflow_id in self.active_executions:
-            performance_metrics = self.performance_monitor.get_workflow_metrics(workflow_id)
-            
-            optimized_status = WorkflowStatus(
-                id=workflow_id,
-                status=current_status.status,
-                progress=current_status.progress,
-                metadata={
-                    **current_status.metadata,
-                    **performance_metrics
-                }
-            )
-            
-            return optimized_status
-        
-        return current_status
-    
-    async def get_system_metrics(self) -> Dict[str, Any]:
-        if not self._initialization_complete:
-            return {"status": "not_initialized"}
-        
-        total_submitted = len(self.workflows)
-        running = len(self.active_executions)
-        failed = self.performance_monitor.get_total_failures()
-        
-        system_metrics = {
-            "orchestrator_status": "active",
-            "uptime_seconds": time.time() - self.start_time,
-            "workflows": {
-                "total_submitted": total_submitted,
-                "running": running,
-                "completed": self.performance_monitor.get_total_completed(),
-                "failed": failed
-            },
-            "providers": self.scheduler.get_scheduling_metrics(),
-            "failover_status": self.failover_manager.get_failover_status(),
-            "resource_utilization": self.resource_manager.get_utilization_metrics(),
-            "queue_status": self.queue_manager.get_status(),
-            "performance_optimization": {
-                "auto_scale_enabled": self.config.auto_scale_enabled,
-                "optimization_enabled": self.config.enable_performance_optimization,
-                "analysis_enabled": True
-            }
+        self.running_workflows: Dict[str, Dict[str, Any]] = {}
+        self.global_metrics: Dict[str, Any] = {
+            'total_workflows': 0,
+            'successful_runs': 0,
+            'failed_runs': 0,
+            'average_latency': 0.0,
+            'cost_per_workflow': 0.0
         }
         
-        return system_metrics
-    
-    async def get_workflow_performance_analysis(self, workflow_id: str) -> Dict[str, Any]:
-        if not self.performance_monitor.has_workflow_metrics(workflow_id):
-            return {"error": "No metrics available for this workflow"}
+        self.distributed_monitor = DistributedMonitor() if enable_monitoring else None
         
-        metrics = self.performance_monitor.get_workflow_metrics(workflow_id)
-        analysis = self.performance_analyzer.analyze_workflow_performance(metrics)
+        self.executor = ThreadPoolExecutor(max_workers=num_workers)
         
-        return analysis
+        self._validate_configuration()
     
-    async def run_optimization_pass(self) -> None:
-        if not self.config.enable_performance_optimization:
-            return
+    def _determine_deployment_strategy(self) -> str:
+        """Determine the optimal deployment strategy based on available resources."""
+        available_resources = self.resource_manager.get_available_resources()
+        
+        if available_resources.get('gpus', 0) > 0:
+            return 'gpu_optimized'
+        elif available_resources.get('cpu_cores', 0) >= 8:
+            return 'cpu_optimized'
+        else:
+            return 'memory_constrained'
+    
+    def _validate_configuration(self):
+        """Validate that all necessary configuration is available."""
+        if not self.provider_configs:
+            raise ValueError("At least one LLM provider configuration is required")
+        
+        for provider_name, config in self.provider_configs.items():
+            if not hasattr(config, 'model') or not config.model:
+                raise ValueError(f"Provider {provider_name} must specify a model")
+    
+    async def execute_workflow(
+        self,
+        workflow_id: str,
+        workflow_spec: Dict[str, Any],
+        priority: int = 5,
+        timeout: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """Execute a workflow with intelligent load balancing and failover."""
+        start_time = time.time()
         
         try:
-            analysis_results = await self.performance_analyzer.run_system_analysis(
-                self.performance_monitor,
-                self.resource_manager
+            logger.info(f"Starting execution of workflow {workflow_id}")
+            
+            if workflow_id in self.running_workflows:
+                raise ValueError(f"Workflow {workflow_id} is already running")
+            
+            self.running_workflows[workflow_id] = {
+                'status': 'running',
+                'priority': priority,
+                'start_time': start_time,
+                'timeout': timeout
+            }
+            
+            if self.distributed_monitor:
+                self.distributed_monitor.register_workflow(workflow_id, start_time)
+            
+            scheduled_nodes = await self.workflow_scheduler.schedule_workflow(workflow_spec)
+            
+            results = await self.workflow_executor.execute_workflow(
+                workflow_id=workflow_id,
+                scheduled_nodes=scheduled_nodes,
+                timeout=timeout
             )
             
-            if analysis_results:
-                await self._apply_optimizer_recommendations(analysis_results)
-                
-                logger.info("Optimization pass completed")
-        
+            execution_time = time.time() - start_time
+            total_cost = await self._calculate_workflow_cost(workflow_spec)
+            
+            final_result = {
+                'workflow_id': workflow_id,
+                'status': 'completed',
+                'results': results,
+                'execution_time': execution_time,
+                'total_cost': total_cost,
+                'timestamp': time.time()
+            }
+            
+            self.global_metrics['total_workflows'] += 1
+            self.global_metrics['successful_runs'] += 1
+            self.global_metrics['average_latency'] = self._calculate_moving_average(
+                self.global_metrics['average_latency'],
+                execution_time,
+                self.global_metrics['successful_runs']
+            )
+            self.global_metrics['cost_per_workflow'] = self._calculate_moving_average(
+                self.global_metrics['cost_per_workflow'],
+                total_cost,
+                self.global_metrics['successful_runs']
+            )
+            
+            self._update_deployment_strategy()
+            
+            logger.info(f"Successfully completed workflow {workflow_id} in {execution_time:.2f}s")
+            
         except Exception as e:
-            logger.error(f"Error during optimization pass: {e}")
+            logger.error(f"Failed to execute workflow {workflow_id}: {str(e)}")
+            execution_time = time.time() - start_time
+            
+            final_result = {
+                'workflow_id': workflow_id,
+                'status': 'failed',
+                'error': str(e),
+                'execution_time': execution_time,
+                'timestamp': time.time()
+            }
+            
+            self.global_metrics['failed_runs'] += 1
+            
+            await self.failover_manager.handle_failure(workflow_id, e)
+        
+        finally:
+            self.running_workflows.pop(workflow_id, None)
+            
+        if self.distributed_monitor:
+            self.distributed_monitor.complete_workflow(workflow_id, final_result['status'])
+        
+        return final_result
     
-    async def _apply_optimizer_recommendations(self, recommendations: Dict[str, Any]) -> None:
-        if recommendations.get("SchedulingStrategyChanged"):
-            new_strategy = recommendations["SchedulingStrategyChanged"]
-            self.scheduler.set_scheduling_strategy(SchedulingStrategy(new_strategy))
+    async def submit_workflows(self, workflows: List[Dict[str, Any]]) -> List[str]:
+        """Submit multiple workflows for parallel execution."""
+        async_tasks = []
         
-        if recommendations.get("ProviderLoadBalancingUpdated"):
-            provider_loads = recommendations["ProviderLoadBalancingUpdated"]
-            for provider_name, load_data in provider_loads.items():
-                logger.info(f"Load balancing updated for {provider_name}: {load_data}")
+        for workflow in workflows:
+            task = self.execute_workflow(
+                workflow_id=workflow['id'],
+                workflow_spec=workflow['spec'],
+                priority=workflow.get('priority', 5),
+                timeout=workflow.get('timeout')
+            )
+            async_tasks.append(task)
         
-        if recommendations.get("FailoverRulesModified"):
-            rule_changes = recommendations["FailoverRulesModified"]
-            for change in rule_changes:
-                logger.info(f"Failover rule change: {change}")
+        results = await asyncio.gather(*async_tasks)
+        
+        workflow_ids = [result['workflow_id'] for result in results]
+        logger.info(f"Successfully submitted {len(workflow_ids)} workflows for execution")
+        
+        return workflow_ids
     
-    async def start(self) -> None:
-        await self.initialize()
+    async def get_workflow_status(self, workflow_id: str) -> Dict[str, Any]:
+        """Get the current status of a workflow."""
+        if workflow_id not in self.running_workflows:
+            return {'workflow_id': workflow_id, 'status': 'not_found'}
         
-        tasks = [
-            asyncio.create_task(self.queue_manager.process_workflows()),
-            asyncio.create_task(self.resource_manager.monitor_resources()),
-            asyncio.create_task(self.metrics_collector.background_collection()),
-            asyncio.create_task(self.auto_scaling_loop()) if self.config.auto_scale_enabled else None
-        ]
-        
-        active_tasks = [task for task in tasks if task is not None]
-        
-        try:
-            await asyncio.gather(*active_tasks)
-        except asyncio.CancelledError:
-            logger.info("Orchestrator shutdown requested")
-        except Exception as e:
-            logger.error(f"Unhandled error in orchestrator: {e}")
+        return self.running_workflows[workflow_id]
     
-    async def auto_scaling_loop(self) -> None:
-        while not self._shutdown_event.is_set():
-            try:
-                await self.resource_manager.auto_scale()
-                await asyncio.sleep(60)  # Check every minute
-            except Exception as e:
-                logger.error(f"Error in auto scaling loop: {e}")
-                await asyncio.sleep(60)
+    async def get_orchestrator_metrics(self) -> Dict[str, Any]:
+        """Get comprehensive metrics about the orchestrator's performance."""
+        current_resources = self.resource_manager.get_current_resources()
+        
+        metrics = {
+            'global_metrics': self.global_metrics.copy(),
+            'current_resources': current_resources,
+            'running_workflows': len(self.running_workflows),
+            'deployment_strategy': self.deployment_strategy,
+            'providers_status': self.provider_manager.get_provider_status()
+        }
+        
+        if self.distributed_monitor:
+            metrics['distributed_monitor'] = self.distributed_monitor.get_monitor_metrics()
+        
+        return metrics
     
-    async def shutdown(self) -> None:
-        logger.info("Starting orchestrator shutdown")
-        self._shutdown_event.set()
+    async def optimize_deployment(self) -> Dict[str, Any]:
+        """Optimize deployment strategy based on current workload patterns."""
+        optimization_results = {
+            'current_strategy': self.deployment_strategy,
+            'recommendations': [],
+            'metrics_before': self.global_metrics.copy(),
+            'metrics_after': None
+        }
         
-        tasks = [
-            self.queue_manager.shutdown(),
-            self.resource_manager.shutdown(),
-            self.metrics_collector.shutdown(),
-            self.workflow_executor.shutdown()
-        ]
+        recommendations = await self.optimizer.generate_recommendations(self.global_metrics)
+        optimization_results['recommendations'] = recommendations
         
-        await asyncio.gather(*tasks, return_exceptions=True)
+        if recommendations:
+            self._apply_recommendations(recommendations)
+            optimization_results['metrics_after'] = self.global_metrics.copy()
         
-        logger.info("Orchestrator shutdown complete")
+        return optimization_results
+    
+    async def _calculate_workflow_cost(self, workflow_spec: Dict[str, Any]) -> float:
+        """Calculate the estimated cost of a workflow execution."""
+        total_cost = 0.0
+        
+        for node in workflow_spec.get('nodes', []):
+            provider = node.get('provider', 'default')
+            model = node.get('model', 'default')
+            node_count = node.get('count', 1)
+            
+            per_node_cost = self.provider_configs.get(provider, {}).get('pricing', {}).get(model, 0.01)
+            total_cost += per_node_cost * node_count
+        
+        return total_cost
+    
+    def _calculate_moving_average(self, current_avg: float, new_value: float, count: int) -> float:
+        """Calculate a moving average with improved precision."""
+        if count == 1:
+            return new_value
+        
+        return (current_avg * (count - 1) + new_value) / count
+    
+    def _update_deployment_strategy(self):
+        """Update the deployment strategy based on performance trends."""
+        current_resources = self.resource_manager.get_available_resources()
+        
+        if current_resources.get('gpus', 0) > 0 and self.deployment_strategy != 'gpu_optimized':
+            self.deployment_strategy = 'gpu_optimized'
+            logger.info("Optimized deployment strategy: GPU optimized")
+        elif current_resources.get('cpu_cores', 0) >= 8 and self.deployment_strategy != 'cpu_optimized':
+            self.deployment_strategy = 'cpu_optimized'
+            logger.info("Optimized deployment strategy: CPU optimized")
+    
+    def _apply_recommendations(self, recommendations: List[Dict[str, Any]]):
+        """Apply optimization recommendations to the orchestrator."""
+        for recommendation in recommendations:
+            action = recommendation.get('action')
+            parameters = recommendation.get('parameters', {})
+            
+            if action == 'increase_workers':
+                self.workflow_scheduler.update_workers(parameters.get('count', 1))
+            elif action == 'switch_provider':
+                self.provider_manager.switch_primary_provider(parameters.get('provider'))
+            elif action == 'enable_feature':
+                feature = parameters.get('feature')
+                if feature == 'caching':
+                    self.workflow_executor.enable_caching()
+                elif feature == 'monitoring':
+                    if not self.distributed_monitor:
+                        self.distributed_monitor = DistributedMonitor()
+            
+            logger.info(f"Applied optimization recommendation: {action}")
+    
+    async def close(self):
+        """Clean up resources and shutdown the orchestrator."""
+        logger.info("Shutting down DistributedOrchestrator")
+        
+        if self.distributed_monitor:
+            await self.distributed_monitor.shutdown()
+        
+        self.executor.shutdown(wait=True)
+        await self.workflow_executor.cleanup()
+        
+        logger.info("DistributedOrchestrator shutdown complete")
