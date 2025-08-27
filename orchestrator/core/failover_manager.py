@@ -1,213 +1,350 @@
-import asyncio
 import logging
-from typing import Dict, List, Optional, Set, Tuple
-from dataclasses import dataclass, field
-from enum import Enum
 import time
+import threading
+from typing import Dict, List, Optional, Any, Callable
+from enum import Enum
+import asyncio
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 
-from .workflow import Workflow
-from .workflow_status import WorkflowStatus
-from .workflow_scheduler import WorkflowScheduler
-from ..providers.llm_providers import LLMProvider, ProviderStatus
-from .performance_monitor import PerformanceMonitor
+from .workflow_status import WorkflowStatus, WorkflowExecutionError
+from .workflow_metrics import WorkflowMetrics
+from ..providers.llm_providers import LLMProvider, ProviderNotAvailableError
 
 logger = logging.getLogger(__name__)
 
-class FailoverLevel(Enum):
-    NONE = "none"
-    SILENT_RETRY = "silent_retry"
-    EXPLICIT_SWITCH = "explicit_switch"
-    FULL_RECOVERY = "full_recovery"
+class FailoverReason(Enum):
+    PROVIDER_UNAVAILABLE = "provider_unavailable"
+    REQUEST_TIMEOUT = "request_timeout"
+    RESPONSE_ERROR = "response_error"
+    RESOURCE_EXHAUSTION = "resource_exhaustion"
+    NETWORK_ERROR = "network_error"
+    UNKNOWN_ERROR = "unknown_error"
 
 @dataclass
-class FailoverRule:
-    provider_name: str
-    trigger_condition: str
-    action: str
-    retry_count: int = 3
-    retry_delay: float = 1.0
-    escalation_provider: Optional[str] = None
-
-@dataclass
-class FailoverState:
-    provider_name: str
-    failure_count: int = 0
-    last_failure_time: float = field(default_factory=time.time)
-    is_available: bool = True
-    switching_in_progress: bool = False
+class FailoverCandidate:
+    provider_id: str
+    provider_class: type
+    priority: int = 0
+    last_successful_call: float = 0.0
+    consecutive_failures: int = 0
+    available: bool = True
+    current_load: float = 0.0
 
 class FailoverManager:
-    def __init__(self, scheduler: WorkflowScheduler, 
-                 performance_monitor: PerformanceMonitor,
-                 failover_level: FailoverLevel = FailoverLevel.EXPLICIT_SWITCH):
-        self.scheduler = scheduler
-        self.performance_monitor = performance_monitor
-        self.failover_level = failover_level
-        self.failover_rules: Dict[str, FailoverRule] = {}
-        self.failover_states: Dict[str, FailoverState] = {}
-        self.active_failovers: Dict[str, str] = {}  # workflow_id -> provider_name
-        self._lock = asyncio.Lock()
+    def __init__(self, config: Dict[str, Any]):
+        self.config = config
+        self.providers: Dict[str, FailoverCandidate] = {}
+        self.active_failover_strategies: Dict[str, str] = {}
+        self.failover_lock = threading.RLock()
+        self._recovery_thread: Optional[threading.Thread] = None
+        self._stop_recovery = threading.Event()
+        self._recovery_interval = config.get('recovery_interval', 30)
+        self._max_consecutive_failures = config.get('max_consecutive_failures', 3)
+        self._provider_timeout = config.get('provider_timeout', 30)
         
-    def add_failover_rule(self, rule: FailoverRule) -> None:
-        self.failover_rules[rule.provider_name] = rule
-        self.failover_states[rule.provider_name] = FailoverState(provider_name=rule.provider_name)
-        logger.info(f"Added failover rule for provider: {rule.provider_name}")
+        self._initialize_providers()
+        self._start_recovery_thread()
     
-    def remove_failover_rule(self, provider_name: str) -> None:
-        if provider_name in self.failover_rules:
-            del self.failover_rules[provider_name]
-        if provider_name in self.failover_states:
-            del self.failover_states[provider_name]
-        logger.info(f"Removed failover rule for provider: {provider_name}")
+    def _initialize_providers(self):
+        provider_configs = self.config.get('provider_configs', {})
+        for provider_id, provider_config in provider_configs.items():
+            provider_class = provider_config.get('class', 'BaseLLMProvider')
+            priority = provider_config.get('priority', 1)
+            self.providers[provider_id] = FailoverCandidate(
+                provider_id=provider_id,
+                provider_class=provider_class,
+                priority=priority
+            )
     
-    async def monitor_provider_health(self, provider_name: str) -> None:
-        while True:
+    def register_provider(self, provider_id: str, provider_class: type, priority: int = 1):
+        with self.failover_lock:
+            self.providers[provider_id] = FailoverCandidate(
+                provider_id=provider_id,
+                provider_class=provider_class,
+                priority=priority
+            )
+        logger.info(f"Registered provider {provider_id} with priority {priority}")
+    
+    def get_available_provider(self, required_capabilities: List[str], current_load: Dict[str, float]) -> Optional[str]:
+        with self.failover_lock:
+            candidates = []
+            current_time = time.time()
+            
+            for provider_id, candidate in self.providers.items():
+                if not candidate.available:
+                    continue
+                    
+                if candidate.consecutive_failures >= self._max_consecutive_failures:
+                    continue
+                
+                if provider_id in current_load and current_load[provider_id] > 0.8:
+                    continue
+                
+                provider_ready = current_time - candidate.last_successful_call < 300
+                if not provider_ready:
+                    continue
+                
+                score = candidate.priority
+                for capability in required_capabilities:
+                    if capability not in candidate.provider_class.capabilities:
+                        score -= 10
+                
+                candidates.append((score, provider_id))
+            
+            if not candidates:
+                return None
+            
+            candidates.sort(reverse=True)
+            return candidates[0][1]
+    
+    def record_failure(self, provider_id: str, reason: FailoverReason, error_details: Dict[str, Any] = None):
+        with self.failover_lock:
+            if provider_id in self.providers:
+                candidate = self.providers[provider_id]
+                candidate.consecutive_failures += 1
+                candidate.available = False
+                candidate.last_successful_call = 0.0
+                
+                logger.warning(f"Recording failure for provider {provider_id}: {reason.value}")
+                
+                if error_details:
+                    logger.debug(f"Error details: {error_details}")
+                
+                self.active_failover_strategies[provider_id] = reason.value
+    
+    def record_success(self, provider_id: str):
+        with self.failover_lock:
+            if provider_id in self.providers:
+                candidate = self.providers[provider_id]
+                candidate.consecutive_failures = 0
+                candidate.available = True
+                candidate.last_successful_call = time.time()
+                
+                if provider_id in self.active_failover_strategies:
+                    del self.active_failover_strategies[provider_id]
+                
+                logger.info(f"Provider {provider_id} recovered successfully")
+    
+    def get_current_failover_strategy(self, provider_id: str) -> str:
+        with self.failover_lock:
+            return self.active_failover_strategies.get(provider_id, "none")
+    
+    def get_provider_status(self) -> Dict[str, Any]:
+        with self.failover_lock:
+            status = {}
+            for provider_id, candidate in self.providers.items():
+                status[provider_id] = {
+                    'available': candidate.available,
+                    'priority': candidate.priority,
+                    'consecutive_failures': candidate.consecutive_failures,
+                    'last_successful_call': candidate.last_successful_call,
+                    'current_failover_strategy': self.get_current_failover_strategy(provider_id)
+                }
+            return status
+    
+    def get_quorum_status(self) -> Dict[str, Any]:
+        with self.failover_lock:
+            total_providers = len(self.providers)
+            available_providers = sum(1 for p in self.providers.values() if p.available)
+            failed_providers = total_providers - available_providers
+            
+            return {
+                'total_providers': total_providers,
+                'available_providers': available_providers,
+                'failed_providers': failed_providers,
+                'quorum_percentage': (available_providers / total_providers * 100) if total_providers > 0 else 0,
+                'is_quorum_available': available_providers > total_providers // 2,
+                'is_degraded': available_providers <= total_providers * 0.75
+            }
+    
+    def _start_recovery_thread(self):
+        self._recovery_thread = threading.Thread(
+            target=self._recovery_loop,
+            daemon=True,
+            name="FailoverRecoveryThread"
+        )
+        self._recovery_thread.start()
+    
+    def _recovery_loop(self):
+        while not self._stop_recovery.is_set():
             try:
-                await self._check_provider_health(provider_name)
-                await asyncio.sleep(30)  # Check every 30 seconds
+                self._attempt_recovery()
+                self._stop_recovery.wait(self._recovery_interval)
             except Exception as e:
-                logger.error(f"Error monitoring provider {provider_name}: {e}")
-                await asyncio.sleep(60)  # Back off on error
+                logger.error(f"Error in recovery loop: {e}")
+                self._stop_recovery.wait(10)
     
-    async def _check_provider_health(self, provider_name: str) -> None:
-        try:
-            provider = self.scheduler.providers[provider_name]
-            
-            if provider.get_status() != ProviderStatus.AVAILABLE:
-                await self._handle_provider_unavailable(provider_name)
-            else:
-                await self._handle_provider_available(provider_name)
-                
-        except Exception as e:
-            logger.warning(f"Failed to check health of provider {provider_name}: {e}")
-            await self._handle_provider_unavailable(provider_name)
-    
-    async def _handle_provider_unavailable(self, provider_name: str) -> None:
-        state = self.failover_states[provider_name]
-        state.failure_count += 1
-        state.last_failure_time = time.time()
-        state.is_available = False
+    def _attempt_recovery(self):
+        failed_providers_ids = []
         
-        if self.failover_level == FailoverLevel.SILENT_RETRY:
-            await self._perform_silent_retry(provider_name)
-        elif self.failover_level == FailoverLevel.EXPLICIT_SWITCH:
-            await self._perform_explicit_switch(provider_name)
-        elif self.failover_level == FailoverLevel.FULL_RECOVERY:
-            await self._perform_full_recovery(provider_name)
+        for provider_id in self.providers:
+            if not self.providers[provider_id].available:
+                failed_providers_ids.append(provider_id)
         
-        logger.warning(f"Provider {provider_name} marked as unavailable (failures: {state.failure_count})")
-    
-    async def _handle_provider_available(self, provider_name: str) -> None:
-        if provider_name in self.failover_states:
-            state = self.failover_states[provider_name]
-            state.is_available = True
-            state.failure_count = 0
-            
-            if provider_name in self.active_failovers:
-                workflow_id = self.active_failovers[provider_name]
-                await self._restore_workflow(workflow_id, provider_name)
-    
-    async def _perform_silent_retry(self, provider_name: str) -> None:
-        state = self.failover_states[provider_name]
+        if not failed_providers_ids:
+            return
         
-        if state.failure_count <= self.failover_rules[provider_name].retry_count:
-            delay = state.failure_count * self.failover_rules[provider_name].retry_delay
-            await asyncio.sleep(delay)
-            
+        logger.info(f"Attempting recovery for providers: {failed_providers_ids}")
+        
+        for provider_id in failed_providers_ids:
             try:
-                await self._check_provider_health(provider_name)
-            except Exception:
-                pass
+                provider = self.providers[provider_id]
+                if provider.provider_class.is_available():
+                    self.record_success(provider_id)
+            except Exception as e:
+                logger.debug(f"Recovery check for {provider_id} failed: {e}")
     
-    async def _perform_explicit_switch(self, provider_name: str) -> None:
-        state = self.failover_states[provider_name]
-        
-        if state.failure_count <= self.failover_rules[provider_name].retry_count and not state.switching_in_progress:
-            state.switching_in_progress = True
-            
-            source_provider = provider_name
-            target_provider = self.failover_rules[provider_name].escalation_provider
-            
-            if target_provider and target_provider != source_provider:
-                logger.info(f"Switching workflows from {source_provider} to {target_provider}")
-                
-                workflows_to_move = []
-                for workflow_id, assigned_provider in self.active_failovers.items():
-                    if assigned_provider == source_provider:
-                        workflows_to_move.append(workflow_id)
-                
-                for workflow_id in workflows_to_move:
-                    await self._switch_workflow(workflow_id, target_provider)
-            
-            state.is_available = False
-            state.switching_in_progress = False
+    def stop(self):
+        self._stop_recovery.set()
+        if self._recovery_thread and self._recovery_thread.is_alive():
+            self._recovery_thread.join(timeout=5)
+
+class FailoverOrchestrator:
+    def __init__(self, config: Dict[str, Any], orchestrator_name: str):
+        self.config = config
+        self.orchestrator_name = orchestrator_name
+        self.failover_manager = FailoverManager(config)
+        self.experiment_id: Optional[str] = None
+        self.workflow_id: Optional[str] = None
+        self._workflow_start_time: Optional[float] = None
+        self._metrics_buffer: List[Dict[str, Any]] = []
+        self._metrics_lock = threading.Lock()
+        self._setup_metrics_collection()
     
-    async def _perform_full_recovery(self, provider_name: str) -> None:
-        state = self.failover_states[provider_name]
-        
-        delay = self.failover_rules[provider_name].retry_delay * state.failure_count
-        await asyncio.sleep(delay)
-        
-        await self._check_provider_health(provider_name)
-        
-        if self.scheduler.providers[provider_name].get_status() == ProviderStatus.AVAILABLE:
-            logger.info(f"Provider {provider_name} recovered from failure")
-            state.is_available = True
-            state.failure_count = 0
+    def _setup_metrics_collection(self):
+        if self.config.get('enable_metrics_collection', True):
+            from ..monitoring.workflow_metrics_collector import WorkflowMetricsCollector
+            self.metrics_collector = WorkflowMetricsCollector(
+                orchestrator_name=self.orchestrator_name,
+                experiment_id=self.experiment_id
+            )
+        else:
+            self.metrics_collector = None
     
-    async def _switch_workflow(self, workflow_id: str, target_provider: str) -> None:
-        workflow = self.performance_monitor.get_workflow(workflow_id)
-        if not workflow:
+    def set_experiment(self, experiment_id: str):
+        self.experiment_id = experiment_id
+        if self.metrics_collector:
+            self.metrics_collector.set_experiment_id(experiment_id)
+        logger.info(f"Set experiment ID for {self.orchestrator_name}: {experiment_id}")
+    
+    def execute_workflow_with_failover(self, workflow_id: str, flow_definition: Dict[str, Any], 
+                                     input_data: Dict[str, Any], options: Dict[str, Any] = None) -> Dict[str, Any]:
+        try:
+            self.workflow_id = workflow_id
+            self._workflow_start_time = time.time()
+            
+            if self.metrics_collector:
+                self.metrics_collector.start_metrics_collection(workflow_id)
+            
+            options = options or {}
+            max_retries = options.get('max_retries', 3)
+            retry_delay = options.get('retry_delay', 1.0)
+            failover_enabled = options.get('failover_enabled', True)
+            
+            if not failover_enabled:
+                from .workflow_executor import WorkflowExecutor
+                executor = WorkflowExecutor(self.config)
+                result = executor.execute(workflow_id, flow_definition, input_data)
+                self._record_workflow_completion('success', result)
+                return result
+            
+            provider_class = options.get('provider_class')
+            if not provider_class:
+                raise ValueError("No provider class specified for failover-enabled execution")
+            
+            provider_id = self.failover_manager.get_available_provider(
+                required_capabilities=provider_class.required_capabilities,
+                current_load={}
+            )
+            
+            if provider_id is None:
+                raise Exception("No available providers found")
+            
+            workflow_executor = self._create_workflow_executor(provider_id, provider_class)
+            result = workflow_executor.execute(workflow_id, flow_definition, input_data)
+            self._record_workflow_completion('success', result)
+            
+            return result
+            
+        except Exception as e:
+            logger.error(f"Workflow {workflow_id} failed: {e}")
+            self._record_workflow_completion('error', {'error': str(e)})
+            raise
+    
+    def _create_workflow_executor(self, provider_id: str, provider_class: type):
+        from .workflow_executor import WorkflowExecutor
+        
+        executor_config = self.config.copy()
+        executor_config['provider_id'] = provider_id
+        executor_config['provider_class'] = provider_class
+        executor_config['failover_manager'] = self.failover_manager
+        
+        return WorkflowExecutor(executor_config, self.orchestrator_name)
+    
+    def _record_workflow_completion(self, status: str, result: Dict[str, Any]):
+        if not self.metrics_collector:
+            return
+        
+        with self._metrics_lock:
+            end_time = time.time()
+            duration = end_time - self._workflow_start_time if self._workflow_start_time else 0
+            
+            metrics = {
+                'experiment_id': self.experiment_id,
+                'workflow_id': self.workflow_id,
+                'orchestrator_name': self.orchestrator_name,
+                'status': status,
+                'duration': duration,
+                'result': result,
+                'timestamp': datetime.now().isoformat(),
+                'failover_info': self.failover_manager.get_current_failover_strategy(self._get_provider_id_from_result(result))
+            }
+            
+            self._metrics_buffer.append(metrics)
+            
+            if len(self._metrics_buffer) >= 10:
+                self._flush_metrics()
+    
+    def _get_provider_id_from_result(self, result: Dict[str, Any]) -> Optional[str]:
+        return result.get('provider_id') if 'provider_id' in result else None
+    
+    def _flush_metrics(self):
+        if not self.metrics_collector or not self._metrics_buffer:
             return
         
         try:
-            old_provider = self.active_failovers.get(workflow_id)
-            if old_provider:
-                self.active_failovers.pop(workflow_id)
-                
-                await self.scheduler._execute_workflow_on_provider(workflow, target_provider)
-                logger.info(f"Switched workflow {workflow_id} from {old_provider} to {target_provider}")
-            
+            batch = self._metrics_buffer.copy()
+            self._metrics_buffer.clear()
+            self.metrics_collector.collect_batch(batch)
         except Exception as e:
-            logger.error(f"Failed to switch workflow {workflow_id} to {target_provider}: {e}")
-    
-    async def _restore_workflow(self, workflow_id: str, original_provider: str) -> None:
-        workflow = self.performance_monitor.get_workflow(workflow_id)
-        if not workflow:
-            return
-        
-        try:
-            await self.scheduler._execute_workflow_on_provider(workflow, original_provider)
-            logger.info(f"Restored workflow {workflow_id} to original provider {original_provider}")
-        except Exception as e:
-            logger.error(f"Failed to restore workflow {workflow_id} to {original_provider}: {e}")
-        
-        self.active_failovers.pop(workflow_id, None)
+            logger.error(f"Failed to flush metrics: {e}")
     
     def get_failover_status(self) -> Dict[str, Any]:
         return {
-            "failover_level": self.failover_level.value,
-            "active_failovers": len(self.active_failovers),
-            "provider_states": {
-                name: {
-                    "failure_count": state.failure_count,
-                    "is_available": state.is_available,
-                    "switching_in_progress": state.switching_in_progress,
-                    "last_failure_time": state.last_failure_time
-                }
-                for name, state in self.failover_states.items()
-            }
+            'orchestrator_name': self.orchestrator_name,
+            'experiment_id': self.experiment_id,
+            'failover_manager_status': self.failover_manager.get_provider_status(),
+            'quorum_status': self.failover_manager.get_quorum_status(),
+            'active_failover_strategies': self.failover_manager.active_failover_strategies
         }
     
-    async def run_emergency_failover(self, affected_provider: str, 
-                                   emergency_provider: str) -> None:
-        with await self._lock:
-            workflows_to_failover = []
-            for workflow_id, provider in self.active_failovers.items():
-                if provider == affected_provider:
-                    workflows_to_failover.append(workflow_id)
-            
-            for workflow_id in workflows_to_failover:
-                await self._switch_workflow(workflow_id, emergency_provider)
-            
-            logger.critical(f"Emergency failover executed: {len(workflows_to_failover)} workflows moved from {affected_provider} to {emergency_provider}")
+    def get_performance_metrics(self) -> Dict[str, Any]:
+        if not self.metrics_collector:
+            return {'error': 'Metrics collection not enabled'}
+        
+        return self.metrics_collector.get_metrics_summary()
+    
+    def get_realtime_failover_status(self) -> Dict[str, Any]:
+        return {
+            'timestamp': datetime.now().isoformat(),
+            'failover_info': self.failover_manager.get_current_failover_strategy('any'),
+            'quorum_info': self.failover_manager.get_quorum_status(),
+            'provider_status': list(self.failover_manager.providers.keys())
+        }
+    
+    def stop(self):
+        self.failover_manager.stop()
+        if self.metrics_collector:
+            self._flush_metrics()
+        logger.info(f"Stopped FailoverOrchestrator: {self.orchestrator_name}")
